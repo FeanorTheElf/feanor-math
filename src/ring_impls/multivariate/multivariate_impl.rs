@@ -1080,11 +1080,9 @@ where
 
 /// Computes the "cumulative binomial function" `sum_(0 <= l <= k) binomial(n + l, n)`
 fn compute_cum_binomial(n: usize, k: usize) -> u64 {
-    ZZi64.sum((0..(k + 1)).map(|l| {
-        binomial(StaticRing::<i128>::RING, (n + l) as i128, &(n as i128))
-            .try_into()
-            .unwrap()
-    })) as u64
+    ZZi64.sum(
+        (0..(k + 1)).map(|l| i64::try_from(binomial(StaticRing::<i128>::RING, (n + l) as i128, &(n as i128))).unwrap()),
+    ) as u64
 }
 
 /// Returns the index of the given monomial within the list of all degree-d monomials, ordered by

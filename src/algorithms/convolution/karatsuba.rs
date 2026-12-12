@@ -3,7 +3,6 @@ use std::cmp::{max, min};
 
 use tracing::instrument;
 
-use crate::algorithms::matmul::ComputeInnerProduct;
 use crate::prelude::*;
 use crate::seq::*;
 
@@ -18,10 +17,9 @@ where
     for i in 0..(lhs.len() + rhs.len()) {
         let from = max(i as isize - lhs.len() as isize + 1, 0) as usize;
         let to = min(rhs.len(), i + 1);
-        let value = <_ as ComputeInnerProduct>::inner_product_ref(
-            ring.get_ring(),
-            (from..to).map(|j| (lhs.at(i - j), rhs.at(j))),
-        );
+        let value = ring
+            .get_ring()
+            .inner_product((from..to).map(|j| (lhs.at(i - j), rhs.at(j))));
         if ADD_ASSIGN {
             ring.add_assign(dst.at_mut(i), value);
         } else {

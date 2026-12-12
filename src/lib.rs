@@ -37,6 +37,8 @@
 #![feature(thread_id_value)]
 #![doc = include_str!("../Readme.md")]
 
+use std::borrow::Borrow;
+
 #[cfg(test)]
 extern crate test;
 
@@ -90,4 +92,19 @@ pub mod unstable_sealed {
     /// the subtrait for new types is unstable, and only available when `unstable-enable`
     /// is active.
     pub trait UnstableSealed {}
+}
+
+pub trait BorrowClone<T>: Borrow<T> {
+    fn into_owned(self) -> T
+    where
+        T: Clone;
+}
+
+impl<B: Borrow<T>, T> BorrowClone<T> for B {
+    default fn into_owned(self) -> T
+    where
+        T: Clone,
+    {
+        self.borrow().clone()
+    }
 }

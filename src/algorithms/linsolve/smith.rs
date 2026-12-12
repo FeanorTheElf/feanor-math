@@ -270,7 +270,7 @@ mod tests {
     use super::*;
     use crate::algorithms::linsolve::LinSolveRing;
     use crate::algorithms::linsolve::extension::solve_right_over_extension;
-    use crate::algorithms::matmul::{ComputeInnerProduct, *};
+    use crate::algorithms::matmul::*;
     use crate::assert_matrix_eq;
     use crate::homomorphism::Homomorphism;
     use crate::ring_impls::extension::MonogenicExtensionStore;
@@ -591,10 +591,9 @@ mod tests {
         assert_el_eq!(
             &field,
             field.one(),
-            <_ as ComputeInnerProduct>::inner_product_ref(
-                field.get_ring(),
-                inv.data().col_at(4).as_iter().zip(matrix.data().row_at(4).as_iter())
-            )
+            field
+                .get_ring()
+                .inner_product(inv.data().col_at(4).as_iter().zip(matrix.data().row_at(4).as_iter()))
         );
 
         println!("total: {} us", (end - start).as_micros());
@@ -625,10 +624,9 @@ mod tests {
         assert_el_eq!(
             &field,
             field.one(),
-            <_ as ComputeInnerProduct>::inner_product_ref(
-                field.get_ring(),
-                inv.data().col_at(4).as_iter().zip(matrix.data().row_at(4).as_iter())
-            )
+            field
+                .get_ring()
+                .inner_product(inv.data().col_at(4).as_iter().zip(matrix.data().row_at(4).as_iter()))
         );
 
         println!("total: {} us", (end - start).as_micros());
@@ -670,10 +668,9 @@ mod tests {
             assert_el_eq!(
                 &field,
                 field.one(),
-                <_ as ComputeInnerProduct>::inner_product_ref(
-                    field.get_ring(),
-                    inv.data().col_at(4).as_iter().zip(matrix.data().row_at(4).as_iter())
-                )
+                field
+                    .get_ring()
+                    .inner_product(inv.data().col_at(4).as_iter().zip(matrix.data().row_at(4).as_iter()))
             );
         });
     }

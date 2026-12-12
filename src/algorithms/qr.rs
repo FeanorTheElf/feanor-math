@@ -2,7 +2,6 @@ use std::cmp::min;
 
 use tracing::instrument;
 
-use crate::algorithms::matmul::ComputeInnerProduct;
 use crate::matrix::*;
 use crate::prelude::*;
 use crate::ring_impls::approx_real::{ApproxRealField, SqrtRing};
@@ -113,22 +112,21 @@ where
     for i in 0..n {
         mus.clear();
         for j in 0..i {
-            mus.push(ring.div(
-                &<_ as ComputeInnerProduct>::inner_product_ref(
-                    ring.get_ring(),
-                    (0..m).map(|k| (matrix.at(k, i), q.at(k, j))),
+            mus.push(
+                ring.div(
+                    &ring
+                        .get_ring()
+                        .inner_product((0..m).map(|k| (matrix.at(k, i), q.at(k, j)))),
+                    &result[j],
                 ),
-                &result[j],
-            ));
+            );
         }
         let (mut target, orthogonalized) = q.reborrow().split_cols(i..(i + 1), 0..i);
         for k in 0..m {
             *target.at_mut(k, 0) = ring.sub_ref_fst(
                 matrix.at(k, i),
-                <_ as ComputeInnerProduct>::inner_product_ref(
-                    ring.get_ring(),
-                    (0..i).map(|j| (&mus[j], orthogonalized.at(k, j))),
-                ),
+                ring.get_ring()
+                    .inner_product((0..i).map(|j| (&mus[j], orthogonalized.at(k, j)))),
             );
         }
         result.push(<_ as RingStore>::sum(
@@ -188,10 +186,9 @@ where
         // update matrix
         let mut rest = matrix.reborrow().submatrix(i..m, (i + 1)..n);
         for j in 0..(n - i - 1) {
-            let inner_product = <_ as ComputeInnerProduct>::inner_product_ref(
-                ring.get_ring(),
-                (0..(m - i)).map(|k| (&householder_vector[k], rest.at(k, j))),
-            );
+            let inner_product = ring
+                .get_ring()
+                .inner_product((0..(m - i)).map(|k| (&householder_vector[k], rest.at(k, j))));
             for k in 0..(m - i) {
                 ring.sub_assign(rest.at_mut(k, j), ring.mul_ref(&inner_product, &householder_vector[k]));
             }
@@ -200,10 +197,9 @@ where
         // update q
         let mut rest = q.reborrow().restrict_cols(i..m);
         for j in 0..m {
-            let inner_product = <_ as ComputeInnerProduct>::inner_product_ref(
-                ring.get_ring(),
-                (0..(m - i)).map(|k| (&householder_vector[k], rest.at(j, k))),
-            );
+            let inner_product = ring
+                .get_ring()
+                .inner_product((0..(m - i)).map(|k| (&householder_vector[k], rest.at(j, k))));
             for k in 0..(m - i) {
                 ring.sub_assign(rest.at_mut(j, k), ring.mul_ref(&inner_product, &householder_vector[k]));
             }

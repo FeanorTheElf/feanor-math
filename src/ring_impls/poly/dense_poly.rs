@@ -1,4 +1,5 @@
 use std::alloc::{Allocator, Global};
+use std::borrow::Borrow;
 use std::cmp::{max, min};
 use std::fmt::Debug;
 
@@ -8,6 +9,7 @@ use serde::de::DeserializeSeed;
 use serde::{Deserializer, Serialize, Serializer};
 use tracing::instrument;
 
+use crate::BorrowClone;
 use crate::algorithms::convolution::*;
 use crate::algorithms::euclid::general_extended_euclid;
 use crate::algorithms::interpolate::interpolate;
@@ -272,13 +274,15 @@ impl<R: RingStore, A: Allocator + Clone + Send + Sync, C: ConvolutionAlgorithm<R
     #[instrument(skip_all, level = "trace")]
     fn prod<I>(&self, els: I) -> Self::Element
     where
-        I: IntoIterator<Item = Self::Element>,
+        I: IntoIterator,
+        I::Item: Borrow<Self::Element>,
     {
         let mut elements = els.into_iter().collect::<Vec<_>>();
         if elements.len() == 0 {
             return self.one();
         }
-        elements.sort_unstable_by_key(|f| self.degree(f).unwrap_or(0));
+        elements.sort_unstable_by_key(|f| self.degree(f.borrow()).unwrap_or(0));
+        let mut elements = elements.into_iter().map(|f| f.into_owned()).collect::<Vec<_>>();
         // this can make it much faster; in particular, in the (not too uncommon) special case that we
         // compute the product of degree 1 polynomials, this means we actually make use of karatsuba
         // multiplication
@@ -1001,7 +1005,11 @@ mod tests {
     fn test_prod() {
         feanor_tracing::DelayedLogger::init_test();
         let poly_ring = DensePolyRing::new(ZZi64, "X");
-        assert_el_eq!(&poly_ring, poly_ring.one(), poly_ring.prod([].into_iter()));
+        assert_el_eq!(
+            &poly_ring,
+            poly_ring.one(),
+            poly_ring.prod::<[El<DensePolyRing<_>>; 0]>([])
+        );
 
         let product =
             poly_ring.prod((0..10).map(|n| poly_ring.add(poly_ring.indeterminate(), poly_ring.inclusion().map(n))));

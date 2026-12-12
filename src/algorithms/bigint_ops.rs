@@ -1,6 +1,6 @@
 use core::fmt;
 use std::alloc::Allocator;
-use std::cmp::{Ordering, max};
+use std::cmp::Ordering;
 
 use serde::Deserializer;
 use serde::de::{self, DeserializeSeed, Visitor};

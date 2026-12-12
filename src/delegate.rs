@@ -1,6 +1,7 @@
 use std::fmt::Debug;
 use std::marker::PhantomData;
 
+use crate::BorrowClone;
 use crate::homomorphism::*;
 use crate::prelude::*;
 use crate::ring::{EnvBindingStrength, HashableElRing};
@@ -495,6 +496,32 @@ impl<R: DelegateRing + PartialEq + ?Sized> RingBase for R {
 
     default fn mul(&self, lhs: Self::Element, rhs: Self::Element) -> Self::Element {
         self.rev_delegate(self.get_delegate().mul(self.delegate(lhs), self.delegate(rhs)))
+    }
+
+    default fn sum<I>(&self, els: I) -> Self::Element
+    where
+        I: IntoIterator,
+        I::Item: std::borrow::Borrow<Self::Element>,
+    {
+        self.rev_delegate(
+            self.get_delegate()
+                .sum(els.into_iter().map(|x| self.delegate(x.into_owned()))),
+        )
+    }
+
+    default fn inner_product<I, U, V>(&self, pairs: I) -> Self::Element
+    where
+        I: IntoIterator<Item = (U, V)>,
+        U: std::borrow::Borrow<Self::Element>,
+        V: std::borrow::Borrow<Self::Element>,
+    {
+        self.rev_delegate(
+            self.get_delegate().inner_product(
+                pairs
+                    .into_iter()
+                    .map(|(a, b)| (self.delegate(a.into_owned()), self.delegate(b.into_owned()))),
+            ),
+        )
     }
 
     default fn is_approximate(&self) -> bool { self.get_delegate().is_approximate() }

@@ -1,8 +1,9 @@
 use std::array::from_fn;
+use std::borrow::Borrow;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::mem::replace;
-use std::ops::{Deref, Range};
+use std::ops::Range;
 use std::sync::Arc;
 
 use feanor_serde::newtype_struct::{DeserializeSeedNewtypeStruct, SerializableNewtypeStruct};
@@ -11,7 +12,7 @@ use serde::de::DeserializeSeed;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::algorithms::convolution::{DefaultConvolutionRing, DynConvolution, SchoolbookConvolution};
-use crate::algorithms::matmul::{ComputeInnerProduct, StrassenHint};
+use crate::algorithms::matmul::StrassenHint;
 use crate::algorithms::poly_factor::FactorPolyField;
 use crate::algorithms::poly_factor::integer::poly_factor_integer;
 use crate::algorithms::poly_gcd::PolyTFracGCDRing;
@@ -182,42 +183,6 @@ where
         debug_assert!(self.base_ring().is_unit(&self.base_ring().ideal_gen(&el.0, &el.1)));
         &el.1
     }
-
-    fn inner_product_impl<J, T1, T2>(&self, els: J) -> RationalFieldEl<I>
-    where
-        J: Iterator<Item = (T1, T2)>,
-        T1: Deref<Target = RationalFieldEl<I>>,
-        T2: Deref<Target = RationalFieldEl<I>>,
-    {
-        let mut current_den = self.integers.one();
-        // rationale: If we take an inner product, there is a significant chance that all summands
-        // have a denominator that divides an unknown "maximal denominator"; It seems likely that
-        // after we have processed some elements, the lcm of all denominators is this maximal denominator,
-        // and thus it makes sense to optimize for the case that the next denominator divides the
-        // maximal denominator
-        let mut current_num = self.integers.zero();
-        for (lhs, rhs) in els {
-            let new_den = self.integers.mul_ref(&lhs.1, &rhs.1);
-            let (quo, rem) = self.integers.euclidean_div_rem(current_den.clone(), &new_den);
-            if self.integers.is_zero(&rem) {
-                current_num = self
-                    .integers
-                    .fma(&lhs.0, &self.integers.mul_ref_fst(&rhs.0, quo), current_num);
-            } else {
-                // we already did the first euclidean division for finding the gcd, so use rem here
-                let gcd = self.integers.ideal_gen(&rem, &new_den);
-                let scale_by = self.integers.checked_div(&new_den, &gcd).unwrap();
-                let quo = self.integers.checked_div(&current_den, &gcd).unwrap();
-                self.integers.mul_assign_ref(&mut current_num, &scale_by);
-                self.integers.mul_assign_ref(&mut current_den, &scale_by);
-                current_num = self
-                    .integers
-                    .fma(&lhs.0, &self.integers.mul_ref_fst(&rhs.0, quo), current_num);
-            }
-        }
-        self.reduce((&mut current_num, &mut current_den));
-        return RationalFieldEl(current_num, current_den);
-    }
 }
 
 impl<I> RationalField<I>
@@ -322,6 +287,70 @@ where
 
     fn is_neg_one(&self, value: &Self::Element) -> bool {
         self.integers.eq_el(&value.0, &self.integers.neg(value.1.clone()))
+    }
+
+    fn sum<J>(&self, els: J) -> Self::Element
+    where
+        J: IntoIterator,
+        J::Item: Borrow<Self::Element>,
+    {
+        // same idea as in `inner_product()`
+        let mut current_den = self.integers.one();
+        let mut current_num = self.integers.zero();
+        for el in els {
+            let el = el.borrow();
+            let (quo, rem) = self.integers.euclidean_div_rem(current_den.clone(), &el.1);
+            if self.integers.is_zero(&rem) {
+                current_num = self.integers.fma(&el.0, &quo, current_num);
+            } else {
+                let gcd = self.integers.ideal_gen(&rem, &el.1);
+                let scale_by = self.integers.checked_div(&el.1, &gcd).unwrap();
+                let quo = self.integers.checked_div(&current_den, &gcd).unwrap();
+                self.integers.mul_assign_ref(&mut current_num, &scale_by);
+                self.integers.mul_assign_ref(&mut current_den, &scale_by);
+                current_num = self.integers.fma(&el.0, &quo, current_num);
+            }
+        }
+        self.reduce((&mut current_num, &mut current_den));
+        return RationalFieldEl(current_num, current_den);
+    }
+
+    fn inner_product<J, L, R>(&self, pairs: J) -> Self::Element
+    where
+        J: IntoIterator<Item = (L, R)>,
+        L: Borrow<Self::Element>,
+        R: Borrow<Self::Element>,
+    {
+        let mut current_den = self.integers.one();
+        // rationale: If we take an inner product, there is a significant chance that all summands
+        // have a denominator that divides an unknown "maximal denominator"; It seems likely that
+        // after we have processed some elements, the lcm of all denominators is this maximal denominator,
+        // and thus it makes sense to optimize for the case that the next denominator divides the
+        // maximal denominator
+        let mut current_num = self.integers.zero();
+        for (lhs, rhs) in pairs {
+            let lhs = lhs.borrow();
+            let rhs = rhs.borrow();
+            let new_den = self.integers.mul_ref(&lhs.1, &rhs.1);
+            let (quo, rem) = self.integers.euclidean_div_rem(current_den.clone(), &new_den);
+            if self.integers.is_zero(&rem) {
+                current_num = self
+                    .integers
+                    .fma(&lhs.0, &self.integers.mul_ref_fst(&rhs.0, quo), current_num);
+            } else {
+                // we already did the first euclidean division for finding the gcd, so use rem here
+                let gcd = self.integers.ideal_gen(&rem, &new_den);
+                let scale_by = self.integers.checked_div(&new_den, &gcd).unwrap();
+                let quo = self.integers.checked_div(&current_den, &gcd).unwrap();
+                self.integers.mul_assign_ref(&mut current_num, &scale_by);
+                self.integers.mul_assign_ref(&mut current_den, &scale_by);
+                current_num = self
+                    .integers
+                    .fma(&lhs.0, &self.integers.mul_ref_fst(&rhs.0, quo), current_num);
+            }
+        }
+        self.reduce((&mut current_num, &mut current_den));
+        return RationalFieldEl(current_num, current_den);
     }
 
     fn is_approximate(&self) -> bool { false }
@@ -696,46 +725,6 @@ where
     }
 }
 
-struct DerefT<T>(T);
-
-impl<T> Deref for DerefT<T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target { &self.0 }
-}
-
-impl<I> ComputeInnerProduct for RationalFieldBase<I>
-where
-    I: RingStore,
-    I::Ring: IntegerRing,
-{
-    fn inner_product_ref<'a, J: IntoIterator<Item = (&'a Self::Element, &'a Self::Element)>>(
-        &self,
-        els: J,
-    ) -> Self::Element
-    where
-        Self::Element: 'a,
-        Self: 'a,
-    {
-        self.inner_product_impl(els.into_iter())
-    }
-
-    fn inner_product_ref_fst<'a, J: IntoIterator<Item = (&'a Self::Element, Self::Element)>>(
-        &self,
-        els: J,
-    ) -> Self::Element
-    where
-        Self::Element: 'a,
-        Self: 'a,
-    {
-        self.inner_product_impl(els.into_iter().map(|(lhs, rhs)| (lhs, DerefT(rhs))))
-    }
-
-    fn inner_product<J: IntoIterator<Item = (Self::Element, Self::Element)>>(&self, els: J) -> Self::Element {
-        self.inner_product_impl(els.into_iter().map(|(lhs, rhs)| (DerefT(lhs), DerefT(rhs))))
-    }
-}
-
 fn make_poly_integral<'a, P, I, const N: usize>(
     poly_ring: &'a P,
     polys: [&El<P>; N],
@@ -886,27 +875,21 @@ mod tests {
         assert_el_eq!(
             ring,
             ring.from_fraction(5, 3),
-            <_ as ComputeInnerProduct>::inner_product(
-                ring.get_ring(),
-                [
-                    (ring.from_fraction(1, 1), ring.from_fraction(1, 1)),
-                    (ring.from_fraction(2, 1), ring.from_fraction(1, 3))
-                ]
-            )
+            ring.inner_product([
+                (ring.from_fraction(1, 1), ring.from_fraction(1, 1)),
+                (ring.from_fraction(2, 1), ring.from_fraction(1, 3))
+            ])
         );
 
         assert_el_eq!(
             ring,
             ring.from_fraction(11, 6),
-            <_ as ComputeInnerProduct>::inner_product(
-                ring.get_ring(),
-                [
-                    (ring.from_fraction(1, 3), ring.from_fraction(2, 1)),
-                    (ring.from_fraction(2, 3), ring.from_fraction(1, 1)),
-                    (ring.from_fraction(2, 3), ring.from_fraction(1, 2)),
-                    (ring.from_fraction(1, 3), ring.from_fraction(1, 2))
-                ]
-            )
+            ring.inner_product([
+                (ring.from_fraction(1, 3), ring.from_fraction(2, 1)),
+                (ring.from_fraction(2, 3), ring.from_fraction(1, 1)),
+                (ring.from_fraction(2, 3), ring.from_fraction(1, 2)),
+                (ring.from_fraction(1, 3), ring.from_fraction(1, 2))
+            ])
         );
     }
 

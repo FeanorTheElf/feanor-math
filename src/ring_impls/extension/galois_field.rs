@@ -14,7 +14,7 @@ use crate::PROBABILISTIC_REPETITIONS;
 use crate::algorithms::convolution::*;
 use crate::algorithms::cyclotomic::{get_prim_root_of_unity, get_prim_root_of_unity_pow2};
 use crate::algorithms::int_factor::*;
-use crate::algorithms::matmul::{ComputeInnerProduct, StrassenHint};
+use crate::algorithms::matmul::StrassenHint;
 use crate::algorithms::poly_factor::cantor_zassenhaus::squarefree_is_irreducible_base;
 use crate::algorithms::poly_gcd::finite::poly_squarefree_part_finite_field;
 use crate::delegate::{DelegateRing, DelegateRingImplFiniteRing};
@@ -644,50 +644,6 @@ where
         DeserializeSeedNewtypeStruct::new("GaloisField", PhantomData::<Impl>)
             .deserialize(deserializer)
             .map(|res| GaloisField::create(res).into())
-    }
-}
-
-impl<Impl> ComputeInnerProduct for GaloisFieldBase<Impl>
-where
-    Impl: RingStore,
-    Impl::Ring: Field + MonogenicExtension + FiniteRing,
-    <BaseRingStore<Impl> as RingStore>::Ring: ZnRing + Field,
-{
-    fn inner_product<I: IntoIterator<Item = (Self::Element, Self::Element)>>(&self, els: I) -> Self::Element {
-        self.rev_delegate(
-            self.get_delegate()
-                .inner_product(els.into_iter().map(|(a, b)| (self.delegate(a), self.delegate(b)))),
-        )
-    }
-
-    fn inner_product_ref<'a, I: IntoIterator<Item = (&'a Self::Element, &'a Self::Element)>>(
-        &self,
-        els: I,
-    ) -> Self::Element
-    where
-        Self::Element: 'a,
-        Self: 'a,
-    {
-        self.rev_delegate(
-            self.get_delegate().inner_product_ref(
-                els.into_iter()
-                    .map(|(a, b)| (self.delegate_ref(a), self.delegate_ref(b))),
-            ),
-        )
-    }
-
-    fn inner_product_ref_fst<'a, I: IntoIterator<Item = (&'a Self::Element, Self::Element)>>(
-        &self,
-        els: I,
-    ) -> Self::Element
-    where
-        Self::Element: 'a,
-        Self: 'a,
-    {
-        self.rev_delegate(
-            self.get_delegate()
-                .inner_product_ref_fst(els.into_iter().map(|(a, b)| (self.delegate_ref(a), self.delegate(b)))),
-        )
     }
 }
 

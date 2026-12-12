@@ -4,7 +4,6 @@ use std::ops::Range;
 
 use tracing::instrument;
 
-use crate::algorithms::matmul::ComputeInnerProduct;
 use crate::homomorphism::Homomorphism;
 use crate::iters::multi_cartesian_product;
 use crate::prelude::*;
@@ -177,15 +176,12 @@ where
     if let Ok(denoms_inv) = denoms_inv {
         return Ok(poly_ring.from_terms((0..x.len()).map(|i| {
             (
-                <_ as ComputeInnerProduct>::inner_product_ref_fst(
-                    base_ring.get_ring(),
-                    (0..x.len()).map(|j| {
-                        (
-                            poly_ring.coefficient_at(&nums[j], i),
-                            base_ring.mul_ref_snd(y.at(j), &denoms_inv[j]),
-                        )
-                    }),
-                ),
+                base_ring.inner_product((0..x.len()).map(|j| {
+                    (
+                        poly_ring.coefficient_at(&nums[j], i),
+                        base_ring.mul_ref_snd(y.at(j), &denoms_inv[j]),
+                    )
+                })),
                 i,
             )
         })));
@@ -230,7 +226,7 @@ where
     let dim_prod = |range: Range<usize>| {
         <_ as RingStore>::prod(
             &ZZi64,
-            range.map(|i| interpolation_points.at(i).len().try_into().unwrap()),
+            range.map(|i| i64::try_from(interpolation_points.at(i).len()).unwrap()),
         ) as usize
     };
     assert_eq!(interpolation_points.len(), poly_ring.indeterminate_count());

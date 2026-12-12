@@ -6,7 +6,6 @@ use tracing::instrument;
 use crate::algorithms::int_bisect::bisect_floor;
 use crate::algorithms::linsolve::smith::determinant_using_pre_smith;
 use crate::algorithms::linsolve::*;
-use crate::algorithms::matmul::ComputeInnerProduct;
 use crate::homomorphism::Homomorphism;
 use crate::matrix::OwnedMatrix;
 use crate::prelude::*;
@@ -28,22 +27,19 @@ where
     let mut power_of_canonical_gen = ring.one();
     ring.mul_assign_gen_power(&mut power_of_canonical_gen, ring.rank());
     let mut current_power = ring.one();
-    return <_ as ComputeInnerProduct>::inner_product(
-        ring,
-        (0..).map_while(|_| {
-            if data.len() == 0 {
-                return None;
-            }
-            let taken_elements = min(data.len(), ring.rank());
-            let chunk = data
-                .drain(..taken_elements)
-                .chain((taken_elements..ring.rank()).map(|_| ring.base_ring().zero()));
-            let current = ring.from_power_basis(chunk);
-            let result = (current, current_power.clone());
-            ring.mul_assign_ref(&mut current_power, &power_of_canonical_gen);
-            return Some(result);
-        }),
-    );
+    return ring.inner_product((0..).map_while(|_| {
+        if data.len() == 0 {
+            return None;
+        }
+        let taken_elements = min(data.len(), ring.rank());
+        let chunk = data
+            .drain(..taken_elements)
+            .chain((taken_elements..ring.rank()).map(|_| ring.base_ring().zero()));
+        let current = ring.from_power_basis(chunk);
+        let result = (current, current_power.clone());
+        ring.mul_assign_ref(&mut current_power, &power_of_canonical_gen);
+        return Some(result);
+    }));
 }
 
 #[stability::unstable(feature = "enable")]

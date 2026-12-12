@@ -11,69 +11,6 @@ use crate::prelude::*;
 /// for matrix multiplication.
 pub mod strassen;
 
-/// Trait to allow rings to provide specialized implementations for inner products, i.e.
-/// the sums `sum_i a[i] * b[i]`.
-pub trait ComputeInnerProduct: RingBase {
-    /// Computes the inner product `sum_i lhs[i] * rhs[i]`.
-    fn inner_product_ref<'a, I: IntoIterator<Item = (&'a Self::Element, &'a Self::Element)>>(
-        &self,
-        els: I,
-    ) -> Self::Element
-    where
-        Self::Element: 'a,
-        Self: 'a;
-
-    /// Computes the inner product `sum_i lhs[i] * rhs[i]`.
-    fn inner_product_ref_fst<'a, I: IntoIterator<Item = (&'a Self::Element, Self::Element)>>(
-        &self,
-        els: I,
-    ) -> Self::Element
-    where
-        Self::Element: 'a,
-        Self: 'a;
-
-    /// Computes the inner product `sum_i lhs[i] * rhs[i]`.
-    fn inner_product<I: IntoIterator<Item = (Self::Element, Self::Element)>>(&self, els: I) -> Self::Element;
-}
-
-impl<R: ?Sized + RingBase> ComputeInnerProduct for R {
-    default fn inner_product_ref_fst<'a, I: IntoIterator<Item = (&'a Self::Element, Self::Element)>>(
-        &self,
-        els: I,
-    ) -> Self::Element
-    where
-        Self::Element: 'a,
-    {
-        let mut result = self.zero();
-        for (l, r) in els {
-            result = self.fma(l, &r, result);
-        }
-        return result;
-    }
-
-    default fn inner_product_ref<'a, I: IntoIterator<Item = (&'a Self::Element, &'a Self::Element)>>(
-        &self,
-        els: I,
-    ) -> Self::Element
-    where
-        Self::Element: 'a,
-    {
-        let mut result = self.zero();
-        for (l, r) in els {
-            result = self.fma(l, r, result);
-        }
-        return result;
-    }
-
-    default fn inner_product<I: IntoIterator<Item = (Self::Element, Self::Element)>>(&self, els: I) -> Self::Element {
-        let mut result = self.zero();
-        for (l, r) in els {
-            result = self.fma(&l, &r, result);
-        }
-        return result;
-    }
-}
-
 /// Trait for objects that can compute a matrix multiplications over some ring.
 pub trait MatmulAlgorithm<R: ?Sized + RingBase> {
     /// Computes the matrix product of `lhs` and `rhs`, and adds the result to `dst`.
@@ -257,10 +194,7 @@ pub fn schoolbook_matmul<R, V1, V2, V3, const ADD_ASSIGN: bool, const T1: bool, 
     assert_eq!(lhs.col_count(), rhs.row_count());
     for i in 0..lhs.row_count() {
         for j in 0..rhs.col_count() {
-            let inner_prod = <_ as ComputeInnerProduct>::inner_product_ref(
-                ring.get_ring(),
-                (0..lhs.col_count()).map(|k| (lhs.at(i, k), rhs.at(k, j))),
-            );
+            let inner_prod = ring.inner_product((0..lhs.col_count()).map(|k| (lhs.at(i, k), rhs.at(k, j))));
             if ADD_ASSIGN {
                 ring.add_assign(dst.at_mut(i, j), inner_prod);
             } else {

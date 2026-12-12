@@ -1,4 +1,5 @@
 use std::alloc::Global;
+use std::borrow::Borrow;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::ops::Range;
@@ -16,7 +17,7 @@ use crate::algorithms::convolution::*;
 use crate::algorithms::cyclotomic::get_prim_root_of_unity_pow2;
 use crate::algorithms::fft::cooley_tuckey::CooleyTuckeyButterfly;
 use crate::algorithms::int_factor::is_prime_power;
-use crate::algorithms::matmul::{ComputeInnerProduct, StrassenHint};
+use crate::algorithms::matmul::StrassenHint;
 use crate::algorithms::sqr_mul::try_generic_abs_square_and_multiply_uninstrumented;
 use crate::delegate::{DelegateRing, DelegateRingImplFiniteRing};
 use crate::function::no_error;
@@ -32,7 +33,7 @@ use crate::ring_properties::ordered::OrderedRingStore;
 use crate::ring_properties::serialization::*;
 use crate::ring_properties::specialization::*;
 use crate::seq::*;
-use crate::{impl_eq_based_self_iso, impl_field_wrap_unwrap_homs, impl_field_wrap_unwrap_isos};
+use crate::{BorrowClone, impl_eq_based_self_iso, impl_field_wrap_unwrap_homs, impl_field_wrap_unwrap_isos};
 
 fn high(x: u128) -> u64 { (x >> 64) as u64 }
 
@@ -341,18 +342,58 @@ impl RingBase for Zn64BBase {
 
     fn sum<I>(&self, els: I) -> Self::Element
     where
-        I: IntoIterator<Item = Self::Element>,
+        I: IntoIterator,
+        I::Item: Borrow<Self::Element>,
     {
         let mut result = self.zero();
         let mut els_it = els.into_iter();
-        while let Some(Zn64BEl(start)) = els_it.next() {
-            let mut current = start as u128;
-            for Zn64BEl(c) in els_it.by_ref().take(self.repr_bound() as usize / 2 - 1) {
-                current += c as u128;
+        while let Some(start) = els_it.next() {
+            let mut current = start.into_owned().0 as u128;
+            for c in els_it.by_ref().take(self.repr_bound() as usize / 2 - 1) {
+                current += c.into_owned().0 as u128;
             }
             self.add_assign(&mut result, self.from_u64_promise_reduced(self.bounded_reduce(current)));
         }
         debug_assert!(result.0 <= self.repr_bound());
+        return result;
+    }
+
+    fn inner_product<I, L, R>(&self, pairs: I) -> Self::Element
+    where
+        I: IntoIterator<Item = (L, R)>,
+        L: Borrow<Self::Element>,
+        R: Borrow<Self::Element>,
+    {
+        debug_assert!(u128::MAX / (self.repr_bound() as u128 * self.repr_bound() as u128) >= 36);
+        const REDUCE_AFTER_STEPS: usize = 32;
+        let mut array_chunks = pairs.into_iter().array_chunks::<REDUCE_AFTER_STEPS>();
+        let mut result = self.zero();
+        while let Some(chunk) = array_chunks.next() {
+            let mut sum: u128 = 0;
+            for (l, r) in chunk {
+                let l = l.into_owned();
+                let r = r.into_owned();
+                debug_assert!(l.0 <= self.repr_bound());
+                debug_assert!(r.0 <= self.repr_bound());
+                sum += l.0 as u128 * r.0 as u128;
+            }
+            self.add_assign(
+                &mut result,
+                Zn64BEl(self.bounded_reduce_larger::<REDUCE_AFTER_STEPS>(sum)),
+            );
+        }
+        let mut sum: u128 = 0;
+        for (l, r) in array_chunks.into_remainder() {
+            let l = l.into_owned();
+            let r = r.into_owned();
+            debug_assert!(l.0 <= self.repr_bound());
+            debug_assert!(r.0 <= self.repr_bound());
+            sum += l.0 as u128 * r.0 as u128;
+        }
+        self.add_assign(
+            &mut result,
+            Zn64BEl(self.bounded_reduce_larger::<REDUCE_AFTER_STEPS>(sum)),
+        );
         return result;
     }
 
@@ -459,58 +500,6 @@ impl InterpolationBaseRing for AsFieldBase<Zn64B> {
         .take(count)
         .collect();
         return (ring, points);
-    }
-}
-
-impl ComputeInnerProduct for Zn64BBase {
-    fn inner_product<I: IntoIterator<Item = (Self::Element, Self::Element)>>(&self, els: I) -> Self::Element {
-        debug_assert!(u128::MAX / (self.repr_bound() as u128 * self.repr_bound() as u128) >= 36);
-        const REDUCE_AFTER_STEPS: usize = 32;
-        let mut array_chunks = els.into_iter().array_chunks::<REDUCE_AFTER_STEPS>();
-        let mut result = self.zero();
-        while let Some(chunk) = array_chunks.next() {
-            let mut sum: u128 = 0;
-            for (l, r) in chunk {
-                debug_assert!(l.0 <= self.repr_bound());
-                debug_assert!(r.0 <= self.repr_bound());
-                sum += l.0 as u128 * r.0 as u128;
-            }
-            self.add_assign(
-                &mut result,
-                Zn64BEl(self.bounded_reduce_larger::<REDUCE_AFTER_STEPS>(sum)),
-            );
-        }
-        let mut sum: u128 = 0;
-        for (l, r) in array_chunks.into_remainder() {
-            debug_assert!(l.0 <= self.repr_bound());
-            debug_assert!(r.0 <= self.repr_bound());
-            sum += l.0 as u128 * r.0 as u128;
-        }
-        self.add_assign(
-            &mut result,
-            Zn64BEl(self.bounded_reduce_larger::<REDUCE_AFTER_STEPS>(sum)),
-        );
-        return result;
-    }
-
-    fn inner_product_ref_fst<'a, I: IntoIterator<Item = (&'a Self::Element, Self::Element)>>(
-        &self,
-        els: I,
-    ) -> Self::Element
-    where
-        Self::Element: 'a,
-    {
-        self.inner_product(els.into_iter().map(|(l, r)| (l.clone(), r)))
-    }
-
-    fn inner_product_ref<'a, I: IntoIterator<Item = (&'a Self::Element, &'a Self::Element)>>(
-        &self,
-        els: I,
-    ) -> Self::Element
-    where
-        Self::Element: 'a,
-    {
-        self.inner_product_ref_fst(els.into_iter().map(|(l, r)| (l, r.clone())))
     }
 }
 
@@ -1542,10 +1531,9 @@ mod tests {
             .fold(Fp.zero(), |l, r| Fp.add(l, r));
 
         bencher.iter(|| {
-            let actual = <_ as ComputeInnerProduct>::inner_product_ref(
-                Fp.get_ring(),
-                lhs.iter().zip(rhs.iter()).map(|x| std::hint::black_box(x)),
-            );
+            let actual = Fp
+                .get_ring()
+                .inner_product(lhs.iter().zip(rhs.iter()).map(|x| std::hint::black_box(x)));
             assert_el_eq!(Fp, expected, actual);
         })
     }

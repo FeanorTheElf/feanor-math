@@ -575,7 +575,7 @@ where
 {
     let mut current = ring.zero();
     let one = ring.one();
-    return ring.prod((0..).map_while(|_| {
+    return ring.prod(repeat(()).map_while(|_| {
         if ring.is_lt(&current, &n) {
             ring.add_assign_ref(&mut current, &one);
             return Some(current.clone());

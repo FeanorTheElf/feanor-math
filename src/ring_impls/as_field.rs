@@ -5,7 +5,7 @@ use feanor_serde::newtype_struct::{DeserializeSeedNewtypeStruct, SerializableNew
 use serde::de::DeserializeSeed;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::algorithms::matmul::{ComputeInnerProduct, StrassenHint};
+use crate::algorithms::matmul::StrassenHint;
 use crate::delegate::*;
 use crate::homomorphism::*;
 use crate::prelude::*;
@@ -367,48 +367,6 @@ where
 {
     fn div(&self, lhs: &Self::Element, rhs: &Self::Element) -> Self::Element {
         FieldEl(self.get_delegate().checked_div(&lhs.0, &rhs.0).unwrap())
-    }
-}
-
-impl<R: RingStore> ComputeInnerProduct for AsFieldBase<R>
-where
-    R::Ring: DivisibilityRing,
-{
-    fn inner_product<I: IntoIterator<Item = (Self::Element, Self::Element)>>(&self, els: I) -> Self::Element {
-        self.rev_delegate(
-            self.get_delegate()
-                .inner_product(els.into_iter().map(|(a, b)| (self.delegate(a), self.delegate(b)))),
-        )
-    }
-
-    fn inner_product_ref<'a, I: IntoIterator<Item = (&'a Self::Element, &'a Self::Element)>>(
-        &self,
-        els: I,
-    ) -> Self::Element
-    where
-        Self::Element: 'a,
-        Self: 'a,
-    {
-        self.rev_delegate(
-            self.get_delegate().inner_product_ref(
-                els.into_iter()
-                    .map(|(a, b)| (self.delegate_ref(a), self.delegate_ref(b))),
-            ),
-        )
-    }
-
-    fn inner_product_ref_fst<'a, I: IntoIterator<Item = (&'a Self::Element, Self::Element)>>(
-        &self,
-        els: I,
-    ) -> Self::Element
-    where
-        Self::Element: 'a,
-        Self: 'a,
-    {
-        self.rev_delegate(
-            self.get_delegate()
-                .inner_product_ref_fst(els.into_iter().map(|(a, b)| (self.delegate_ref(a), self.delegate(b)))),
-        )
     }
 }
 

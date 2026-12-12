@@ -1,6 +1,5 @@
 use tracing::instrument;
 
-use crate::algorithms::matmul::ComputeInnerProduct;
 use crate::homomorphism::Homomorphism;
 use crate::matrix::*;
 use crate::prelude::*;
@@ -92,15 +91,12 @@ pub fn fincke_pohst<I, R, H, V, F>(
                     i -= 1;
                     update(&mut current[i], &centers[i]);
                 } else {
-                    linear_components[i] = <_ as ComputeInnerProduct>::inner_product_ref_fst(
-                        RR.get_ring(),
-                        (0..i).map(|j| {
-                            (
-                                quadratic_form.at(j, i),
-                                RR.sub_ref_snd(h.map_ref(&current[j]), &target[j]),
-                            )
-                        }),
-                    );
+                    linear_components[i] = RR.inner_product((0..i).map(|j| {
+                        (
+                            quadratic_form.at(j, i),
+                            RR.sub_ref_snd(h.map_ref(&current[j]), &target[j]),
+                        )
+                    }));
                     let center = RR.sub_ref_fst(&target[i], RR.div(&linear_components[i], quadratic_form.at(i, i)));
                     let center_int = RR.get_ring().round_to_integer(ZZ, center).unwrap();
                     current[i] = center_int.clone();

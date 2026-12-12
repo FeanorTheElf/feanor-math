@@ -1,4 +1,5 @@
 use std::alloc::Global;
+use std::borrow::Borrow;
 use std::cell::OnceCell;
 use std::cmp::min;
 use std::fmt::Debug;
@@ -80,8 +81,10 @@ where
     integer_ring: I,
     modulus: El<I>,
     twice_modulus: El<I>,
+    modulus_plus_one: El<I>,
     inverse_modulus: El<I>,
     inverse_modulus_bitshift: usize,
+    inner_product_chunk_len: usize,
 }
 
 /// Ring representing `Z/nZ`, computing the modular reductions
@@ -115,20 +118,35 @@ where
         // check that this expression does not overflow
         _ = integer_ring.mul_ref_snd(integer_ring.pow(modulus.clone(), 2), &inverse_modulus);
 
+        let modulus_plus_one = integer_ring.add_ref_fst(&modulus, integer_ring.one());
+        let inner_product_chunk_len = Self::compute_inner_product_chunk_len(&integer_ring, &modulus, &inverse_modulus);
+
         return ZnGBBase {
+            inner_product_chunk_len,
             twice_modulus: integer_ring.add_ref(&modulus, &modulus),
             integer_ring,
             modulus,
             inverse_modulus,
             inverse_modulus_bitshift: k,
+            modulus_plus_one,
         };
     }
 
+    /// Reduces `0 <= n <= (2 * modulus)^2` to `0 <= n <= 2 * modulus`, while preserving its
+    /// residue modulo `modulus`.
     fn bounded_reduce(&self, n: &mut El<I>) {
-        debug_assert!(
-            self.integer_ring
-                .is_leq(&n, &self.integer_ring.mul_ref(&self.twice_modulus, &self.twice_modulus))
-        );
+        self.barrett_step(n);
+        debug_assert!(self.integer_ring.is_leq(&n, &self.twice_modulus));
+    }
+
+    /// Performs a single step of Barett reduction, without any assumptions on the size of `n`
+    /// (except that it is nonnegative).
+    ///
+    /// The residue of `n` modulo `modulus` is preserved and `n` remains nonnegative. Writing
+    /// `inverse_modulus = 2^k / modulus - e` with `0 <= e < 1`, the result `r` satisfies
+    /// `r < modulus + n * modulus / 2^k`. In particular, `r < 2 * modulus` if `n <= 2^k`, and
+    /// `2^k >= (2 * modulus)^2` by the choice of `k`.
+    fn barrett_step(&self, n: &mut El<I>) {
         debug_assert!(!self.integer_ring.is_neg(&n));
 
         let mut subtract = self.integer_ring.mul_ref(&n, &self.inverse_modulus);
@@ -137,7 +155,41 @@ where
         self.integer_ring.mul_assign_ref(&mut subtract, &self.modulus);
         self.integer_ring.sub_assign(n, subtract);
 
-        debug_assert!(self.integer_ring.is_lt(&n, &self.twice_modulus));
+        debug_assert!(!self.integer_ring.is_neg(&n));
+    }
+
+    /// Reduces a sum of at most `self.inner_product_chunk_len` products of elements
+    /// of this ring (i.e. values `<= (2 * modulus)^2`), by chaining two Barett steps.
+    ///
+    /// For `n <= m * (2 * modulus)^2 <= m * 2^k`, the first step yields a value
+    /// `< (m + 1) * modulus <= (2 * modulus)^2 <= 2^k` (since `m + 1 <= 4 * modulus`,
+    /// guaranteed by the choice of `inner_product_chunk_len`), hence the second step yields a
+    /// value `< 2 * modulus`.
+    fn reduce_product_sum(&self, mut n: El<I>) -> ZnGBEl<I> {
+        self.barrett_step(&mut n);
+        if self.integer_ring.is_gt(&n, &self.twice_modulus) {
+            self.barrett_step(&mut n);
+        }
+        debug_assert!(self.integer_ring.is_leq(&n, &self.twice_modulus));
+        return ZnGBEl(n);
+    }
+
+    /// Computes `inner_product_chunk_len`, i.e. the number of products we can sum
+    /// before reducing in [`ComputeInnerProduct::inner_product()`]. This is bounded
+    /// by two conditions:
+    ///  - correctness of [`ZnGBBase::reduce_product_sum()`] requires `m + 1 <= 4 * modulus`
+    ///  - for integer rings of bounded size, no intermediate value may overflow; the largest one is
+    ///    `m * (2 * modulus)^2 * inverse_modulus`, which is computed during the first Barett step
+    fn compute_inner_product_chunk_len(integer_ring: &I, modulus: &El<I>, inverse_modulus: &El<I>) -> usize {
+        const MAX_LOG2_CHUNK_LEN: usize = 30;
+        // `2^(log2(n) + 1) <= 2n`, which satisfies `m + 1 <= 4n` since `n >= 2`
+        let mut log2_chunk_len = min(integer_ring.abs_log2_floor(modulus).unwrap() + 1, MAX_LOG2_CHUNK_LEN);
+        if let Some(representable_bits) = integer_ring.get_ring().representable_bits() {
+            let used_bits = 2 * (integer_ring.abs_log2_ceil(modulus).unwrap() + 1)
+                + integer_ring.abs_log2_ceil(inverse_modulus).unwrap_or(0);
+            log2_chunk_len = min(log2_chunk_len, representable_bits.saturating_sub(used_bits));
+        }
+        return 1 << log2_chunk_len;
     }
 }
 
@@ -249,6 +301,34 @@ where
         self.bounded_reduce(&mut lhs.0);
     }
 
+    fn inner_product<J, L, R>(&self, pairs: J) -> ZnGBEl<I>
+    where
+        L: Borrow<ZnGBEl<I>>,
+        R: Borrow<ZnGBEl<I>>,
+        J: IntoIterator<Item = (L, R)>,
+    {
+        let mut result = self.zero();
+        let mut current = self.integer_ring.zero();
+        let mut current_len = 0;
+        for (l, r) in pairs {
+            let (l, r) = (l.borrow(), r.borrow());
+            debug_assert!(self.integer_ring.is_leq(&l.0, &self.twice_modulus));
+            debug_assert!(self.integer_ring.is_leq(&r.0, &self.twice_modulus));
+            current = self.integer_ring.fma(&l.0, &r.0, current);
+            current_len += 1;
+            if current_len == self.inner_product_chunk_len {
+                let reduced = self.reduce_product_sum(std::mem::replace(&mut current, self.integer_ring.zero()));
+                self.add_assign(&mut result, reduced);
+                current_len = 0;
+            }
+        }
+        if current_len > 0 {
+            let reduced = self.reduce_product_sum(current);
+            self.add_assign(&mut result, reduced);
+        }
+        return result;
+    }
+
     fn from_int(&self, value: i32) -> Self::Element { RingRef::from(self).coerce(&StaticRing::<i32>::RING, value) }
 
     fn eq_el(&self, lhs: &Self::Element, rhs: &Self::Element) -> bool {
@@ -274,11 +354,7 @@ where
     fn is_one(&self, value: &Self::Element) -> bool {
         debug_assert!(self.integer_ring.is_leq(&value.0, &self.twice_modulus));
 
-        self.integer_ring.is_one(&value.0)
-            || self.integer_ring.eq_el(
-                &value.0,
-                &self.integer_ring.add_ref_fst(&self.modulus, self.integer_ring.one()),
-            )
+        self.integer_ring.is_one(&value.0) || self.integer_ring.eq_el(&value.0, &self.modulus_plus_one)
     }
 
     fn fmt_el_within<'a>(
@@ -337,6 +413,8 @@ where
             inverse_modulus: self.inverse_modulus.clone(),
             inverse_modulus_bitshift: self.inverse_modulus_bitshift,
             twice_modulus: self.twice_modulus.clone(),
+            modulus_plus_one: self.modulus_plus_one.clone(),
+            inner_product_chunk_len: self.inner_product_chunk_len,
         }
     }
 }

@@ -7,7 +7,6 @@ use serde::Serialize;
 use serde::de::DeserializeSeed;
 use tracing::instrument;
 
-use crate::algorithms::matmul::ComputeInnerProduct;
 use crate::ring_impls::primitive_int::*;
 use crate::ring_impls::zn::*;
 use crate::ring_properties::divisibility::DivisibilityRingStore;
@@ -605,8 +604,7 @@ where
     ) -> zn_big::ZnGBEl<K> {
         assert_eq!(self.len(), el.data.len());
         let small_integer_ring = self.at(0).integer_ring();
-        let result = <_ as ComputeInnerProduct>::inner_product_ref_fst(
-            self.total_ring.get_ring(),
+        let result = self.total_ring.inner_product(
             self.components
                 .iter()
                 .zip(el.data.into_iter())

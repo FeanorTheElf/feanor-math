@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::ops::Deref;
@@ -408,24 +409,43 @@ pub trait RingBase: PartialEq + Debug + Send + Sync {
 
     /// Sums the elements given by the iterator.
     ///
-    /// The implementation might be as simple as `els.fold(self.zero(), |a, b| self.add(a, b))`, but
-    /// can be more efficient than that in some cases.
+    /// The default implementation chains [`RingBase::add_ref_snd()`], but certain rings may offer
+    /// more efficient implementations.
     fn sum<I>(&self, els: I) -> Self::Element
     where
-        I: IntoIterator<Item = Self::Element>,
+        I: IntoIterator,
+        I::Item: Borrow<Self::Element>,
     {
-        els.into_iter().fold(self.zero(), |a, b| self.add(a, b))
+        els.into_iter()
+            .fold(self.zero(), |a, b| self.add_ref_snd(a, b.borrow()))
+    }
+
+    /// Computes the inner product of two iterators.
+    ///
+    /// The default implementation chains [`RingBase::fma()`], but certain rings may offer more
+    /// efficient implementations.
+    fn inner_product<I, L, R>(&self, pairs: I) -> Self::Element
+    where
+        I: IntoIterator<Item = (L, R)>,
+        L: Borrow<Self::Element>,
+        R: Borrow<Self::Element>,
+    {
+        pairs
+            .into_iter()
+            .fold(self.zero(), |a, (l, r)| self.fma(l.borrow(), r.borrow(), a))
     }
 
     /// Computes the product of the elements given by the iterator.
     ///
-    /// The implementation might be as simple as `els.fold(self.one(), |a, b| self.mul(a, b))`, but
-    /// can be more efficient than that in some cases.
+    /// The default implementation chains [`RingBase::mul_ref_snd()`], but certain rings may offer
+    /// more efficient implementations.
     fn prod<I>(&self, els: I) -> Self::Element
     where
-        I: IntoIterator<Item = Self::Element>,
+        I: IntoIterator,
+        I::Item: Borrow<Self::Element>,
     {
-        els.into_iter().fold(self.one(), |a, b| self.mul(a, b))
+        els.into_iter()
+            .fold(self.one(), |a, b| self.mul_ref_snd(a, b.borrow()))
     }
 
     /// Returns the characteristic of this ring as an element of the given
@@ -717,9 +737,35 @@ pub trait RingStore: Sized + Send + Sync + Clone {
     /// but may be faster.
     fn sum<I>(&self, els: I) -> El<Self>
     where
-        I: IntoIterator<Item = El<Self>>,
+        I: IntoIterator,
+        I::Item: Borrow<El<Self>>,
     {
         self.get_ring().sum(els)
+    }
+
+    /// Computes the inner product of all tuples returned by the iterator.
+    ///
+    /// This is equivalent to
+    /// ```rust
+    /// # use feanor_math::prelude::*;
+    /// # use feanor_math::assert_el_eq;
+    /// fn inner_product<R, I>(ring: R, els: I) -> El<R>
+    /// where
+    ///     R: RingStore,
+    ///     I: IntoIterator<Item = (El<R>, El<R>)>,
+    /// {
+    ///     els.into_iter().fold(ring.zero(), |a, (l, r)| ring.fma(&l, &r, a))
+    /// }
+    /// # assert_el_eq!(ZZi64, ZZi64.inner_product([(1, 2), (-3, 4)]), inner_product(ZZi64, [(1, 2), (-3, 4)]))
+    /// ```
+    /// but may be faster.
+    fn inner_product<I, L, R>(&self, pairs: I) -> El<Self>
+    where
+        I: IntoIterator<Item = (L, R)>,
+        L: Borrow<El<Self>>,
+        R: Borrow<El<Self>>,
+    {
+        self.get_ring().inner_product(pairs)
     }
 
     /// Equivalent of [`RingStore::sum()`] if the producer of the ring elements
@@ -762,7 +808,8 @@ pub trait RingStore: Sized + Send + Sync + Clone {
     /// but may be faster.
     fn prod<I>(&self, els: I) -> El<Self>
     where
-        I: IntoIterator<Item = El<Self>>,
+        I: IntoIterator,
+        I::Item: Borrow<El<Self>>,
     {
         self.get_ring().prod(els)
     }
