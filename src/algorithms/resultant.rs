@@ -108,8 +108,14 @@ where
                 let poly_ring_embedding = new_poly_ring.lifted_hom(poly_ring, &embedding);
                 let local_f = poly_ring_embedding.map_ref(f);
                 let local_g = poly_ring_embedding.map_ref(g);
-                let local_resultant = <_ as ComputeResultantRing>::resultant(&new_poly_ring, local_f, local_g);
-                return local_resultant;
+                // the leading coefficients might vanish locally, so we must use the formal degrees
+                return <_ as ComputeResultantRing>::resultant_formal(
+                    &new_poly_ring,
+                    local_f,
+                    poly_ring.degree(f).unwrap(),
+                    local_g,
+                    poly_ring.degree(g).unwrap(),
+                );
             })
         })
         .collect::<Vec<_>>();
@@ -149,6 +155,46 @@ pub trait ComputeResultantRing: RingBase {
         P: RingStore + Copy,
         P::Ring: PolyRing,
         BaseRingStore<P>: RingStore<Ring = Self>;
+
+    /// Computes the resultant of `f` and `g` w.r.t. the given formal degrees `fdeg >= deg(f)`
+    /// and `gdeg >= deg(g)`, i.e. the determinant of the linear map
+    /// ```text
+    ///   R[X]_gdeg  x  R[X]_fdeg  ->  R[X]_(fdeg + gdeg),
+    ///        a     ,      b      ->      af + bg
+    /// ```
+    ///
+    /// It is computed from the standard resultant using the formula
+    /// ```text
+    ///   Res_(m, n)(f, g) = (-1)^(n (m - deg(f))) a_m^(n - deg(g)) b_n^(m - deg(f)) Res(f, g)
+    /// ```
+    /// where `a_m` resp. `b_n` are the (possibly zero) coefficients of `X^m` resp. `X^n`
+    /// in `f` resp. `g`.
+    fn resultant_formal<P>(poly_ring: P, f: El<P>, f_deg: usize, g: El<P>, g_deg: usize) -> Self::Element
+    where
+        P: RingStore + Copy,
+        P::Ring: PolyRing,
+        BaseRingStore<P>: RingStore<Ring = Self>,
+    {
+        let base_ring = poly_ring.base_ring();
+        let (Some(actual_f_deg), Some(actual_g_deg)) = (poly_ring.degree(&f), poly_ring.degree(&g)) else {
+            return base_ring.zero();
+        };
+        assert!(f_deg >= actual_f_deg);
+        assert!(g_deg >= actual_g_deg);
+        let correction = base_ring.mul(
+            base_ring.pow(poly_ring.coefficient_at(&f, f_deg).clone(), g_deg - actual_g_deg),
+            base_ring.pow(poly_ring.coefficient_at(&g, g_deg).clone(), f_deg - actual_f_deg),
+        );
+        let correction = if (g_deg * (f_deg - actual_f_deg)) % 2 == 1 {
+            base_ring.neg(correction)
+        } else {
+            correction
+        };
+        if base_ring.is_zero(&correction) {
+            return correction;
+        }
+        return base_ring.mul(Self::resultant(poly_ring, f, g), correction);
+    }
 }
 
 impl<R: ?Sized + LiftPolyEvalRing + Domain + SelfIso> ComputeResultantRing for R {
@@ -231,7 +277,7 @@ where
         }));
         let g_int = ZZX.from_terms(ring.terms(&g).map(|(c, i)| {
             let (a, b) = (QQ.get_ring().num(c), QQ.get_ring().den(c));
-            (ZZ.checked_div(&ZZ.mul_ref(&f_den_lcm, a), b).unwrap(), i)
+            (ZZ.checked_div(&ZZ.mul_ref(&g_den_lcm, a), b).unwrap(), i)
         }));
         let result_unscaled = <_ as ComputeResultantRing>::resultant(&ZZX, f_int, g_int);
         return QQ.from_fraction(
@@ -244,73 +290,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // #[test]
-    // #[allow(deprecated)]
-    // fn test_resultant_local_polynomial() {
-    //     let ZZ = ZZbig;
-    //     let QQ = RationalField::new(ZZ);
-    //     // we eliminate `Y`, so add it as the outer indeterminate
-    //     let QQX = DensePolyRing::new(&QQ, "X");
-    //     let QQXY = DensePolyRing::new(&QQX, "Y");
-    //     let ZZ_to_QQ = QQ.int_hom();
-
-    //     // 1 + X^2 + 2 Y + (1 + X) Y^2
-    //     let f = QQXY.from_terms(
-    //         [(vec![(1, 0), (1, 2)], 0), (vec![(2, 0)], 1), (vec![(1, 0), (1, 1)], 2)]
-    //             .into_iter()
-    //             .map(|(v, i)| (QQX.from_terms(v.into_iter().map(|(c, j)| (ZZ_to_QQ.map(c), j))), i)),
-    //     );
-
-    //     // 3 + X + (2 + X) Y + (1 + X + X^2) Y^2
-    //     let g = QQXY.from_terms(
-    //         [
-    //             (vec![(3, 0), (1, 1)], 0),
-    //             (vec![(2, 0), (1, 1)], 1),
-    //             (vec![(1, 0), (1, 1), (1, 2)], 2),
-    //         ]
-    //         .into_iter()
-    //         .map(|(v, i)| (QQX.from_terms(v.into_iter().map(|(c, j)| (ZZ_to_QQ.map(c), j))), i)),
-    //     );
-
-    //     let actual = <_ as ComputeResultantRing>::resultant(&QQXY, f.clone(), g.clone());
-    //     let [expected] = QQX.with_wrapped_indeterminate(|X| {
-    //         [X.pow_ref(8) + 2 * X.pow_ref(7) + 3 * X.pow_ref(6)
-    //             - 5 * X.pow_ref(5)
-    //             - 10 * X.pow_ref(4)
-    //             - 7 * X.pow_ref(3)
-    //             + 8 * X.pow_ref(2)
-    //             + 8 * X
-    //             + 4]
-    //     });
-    //     assert_el_eq!(&QQX, &expected, &actual);
-
-    //     let QQYX = MultivariatePolyRingImpl::new(&QQ, 2);
-    //     // reverse the order of indeterminates, so that we indeed eliminate `Y`
-    //     let [f, g] = QQYX.with_wrapped_indeterminates(|[Y, X]| {
-    //         [
-    //             1 + X.pow_ref(2) + 2 * Y + (1 + X) * Y.pow_ref(2),
-    //             3 + X + (2 + X) * Y + (1 + X + X.pow_ref(2)) * Y.pow_ref(2),
-    //         ]
-    //     });
-
-    //     let gb = buchberger::<_, _>(&QQYX, vec![f, g], Lex);
-    //     let expected = gb
-    //         .into_iter()
-    //         .filter(|poly| QQYX.appearing_indeterminates(&poly).len() == 1)
-    //         .collect::<Vec<_>>();
-    //     assert!(expected.len() == 1);
-    //     let expected = QQX
-    //         .normalize(
-    //             QQX.from_terms(
-    //                 QQYX.terms(&expected[0])
-    //                     .map(|(c, m)| (c.clone(), QQYX.exponent_at(m, 1))),
-    //             ),
-    //         )
-    //         .0;
-
-    //     assert_el_eq!(QQX, expected, actual);
-    // }
 
     #[test]
     fn test_resultant_local_integer() {
@@ -337,6 +316,53 @@ mod tests {
             ZZ,
             ZZ.pow(ZZ.parse("381380816531458621441", 10).unwrap(), 8),
             <_ as ComputeResultantRing>::resultant(&ZZX, f, g)
+        );
+    }
+
+    #[test]
+    fn test_resultant_leading_coeff_vanishes_locally() {
+        feanor_tracing::DelayedLogger::init_test();
+        let ZZ = ZZbig;
+        let ZZX = DensePolyRing::new(ZZ, "X");
+        let ZZXY = DensePolyRing::new(&ZZX, "Y");
+
+        // the leading coefficient `X` of `f` vanishes at the evaluation point `X = 0`
+        let X = ZZXY.inclusion().map(ZZX.indeterminate());
+        let Y = ZZXY.indeterminate();
+        let f = ZZXY.add(ZZXY.mul_ref(&X, &Y), ZZXY.one());
+        let g = ZZXY.sub(ZZXY.sub(ZZXY.pow(Y.clone(), 3), Y), ZZXY.one());
+
+        let [expected] = ZZX.with_wrapped_indeterminate(|X| [X.pow_ref(2) - X.pow_ref(3) - 1]);
+        assert_el_eq!(ZZX, expected, <_ as ComputeResultantRing>::resultant(&ZZXY, f, g));
+    }
+
+    #[test]
+    fn test_resultant_formal() {
+        let ZZ = ZZbig;
+        let ZZX = DensePolyRing::new(ZZ, "X");
+        let [f, g] = ZZX.with_wrapped_indeterminate(|X| [X + 1, X - 2]);
+        let res_formal = |f_deg, g_deg| {
+            <_ as ComputeResultantRing>::resultant_formal(&ZZX, f.clone(), f_deg, g.clone(), g_deg)
+        };
+        assert_el_eq!(ZZ, ZZ.int_hom().map(-3), res_formal(1, 1));
+        assert_el_eq!(ZZ, ZZ.int_hom().map(3), res_formal(2, 1));
+        assert_el_eq!(ZZ, ZZ.int_hom().map(-3), res_formal(1, 2));
+        assert_el_eq!(ZZ, ZZ.zero(), res_formal(2, 2));
+    }
+
+    #[test]
+    fn test_resultant_rational_different_denominators() {
+        feanor_tracing::DelayedLogger::init_test();
+        let QQ = RationalField::new(ZZbig);
+        let QQX = DensePolyRing::new(&QQ, "X");
+        let half = QQ.invert(&QQ.int_hom().map(2)).unwrap();
+        let third = QQ.invert(&QQ.int_hom().map(3)).unwrap();
+        let f = QQX.sub(QQX.indeterminate(), QQX.inclusion().map_ref(&half));
+        let g = QQX.sub(QQX.indeterminate(), QQX.inclusion().map_ref(&third));
+        assert_el_eq!(
+            QQ,
+            QQ.sub(half, third),
+            <_ as ComputeResultantRing>::resultant(&QQX, f, g)
         );
     }
 
