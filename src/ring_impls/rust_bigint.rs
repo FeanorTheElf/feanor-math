@@ -82,7 +82,8 @@ impl<A: Allocator + Send + Sync + Clone> RustBigIntRingBase<A> {
     /// If the given big integer fits into a `i128`, this will be
     /// returned. Otherwise, `None` is returned.
     pub fn map_i128(&self, val: &RustBigInt<A>) -> Option<i128> {
-        match effective_length(&val.1) {
+        debug_assert!(val.1.len() == 0 || *val.1.last().unwrap() != 0);
+        match val.1.len() {
             0 => Some(0),
             1 if val.0 => Some(-(val.1[0] as i128)),
             1 if !val.0 => Some(val.1[0] as i128),
@@ -112,22 +113,23 @@ impl<A: Allocator + Send + Sync + Clone> RustBigIntRingBase<A> {
     pub fn from_base_u64_repr(&self, data: &[u64]) -> RustBigInt<A> {
         let mut result = Vec::with_capacity_in(data.len(), self.allocator.clone());
         result.extend_from_slice(data);
+        truncate_zeros(&mut result);
         RustBigInt(false, result)
     }
 
     /// Computes `lhs * rhs * 2**shift + summand`.
     #[stability::unstable(feature = "enable")]
-    pub fn fma_i64_with_shift(
+    pub fn fma_i64_shift(
         &self,
         lhs: &RustBigInt<A>,
         rhs: i64,
         mut summand: RustBigInt<A>,
-        shift: u32,
+        shift: usize,
     ) -> RustBigInt<A> {
         if (rhs < 0) ^ lhs.0 == summand.0 {
-            bigint_fma_small_ref_fst(&lhs.1, rhs.unsigned_abs(), &mut summand.1, shift);
+            bigint_fma_small_shift(&mut summand.1, &lhs.1, rhs.unsigned_abs(), shift);
         } else {
-            let negated = bigint_fms_small_ref_fst(&lhs.1, rhs.unsigned_abs(), &mut summand.1, shift).is_err();
+            let negated = bigint_fms_small_shift(&mut summand.1, &lhs.1, rhs.unsigned_abs(), shift);
             summand.0 ^= negated;
         }
         return summand;
@@ -157,7 +159,7 @@ impl<A: Allocator + Send + Sync + Clone> RingBase for RustBigIntRingBase<A> {
                 bigint_add(lhs_val, rhs_val, 0);
             }
             (RustBigInt(lhs_sgn, lhs_val), RustBigInt(_, rhs_val)) => {
-                let negated = bigint_sub(lhs_val, &rhs_val, 0).is_err();
+                let negated = bigint_sub(lhs_val, &rhs_val, 0);
                 *lhs_sgn ^= negated;
             }
         }
@@ -191,7 +193,7 @@ impl<A: Allocator + Send + Sync + Clone> RingBase for RustBigIntRingBase<A> {
 
     fn mul_int(&self, mut lhs: Self::Element, rhs: i32) -> Self::Element {
         lhs.0 ^= rhs < 0;
-        core_fma_small_ref_snd(&mut lhs.1, rhs.unsigned_abs().into(), &[], 0);
+        bigint_mul_small(&mut lhs.1, rhs.unsigned_abs().into());
         return lhs;
     }
 
@@ -199,7 +201,9 @@ impl<A: Allocator + Send + Sync + Clone> RingBase for RustBigIntRingBase<A> {
 
     fn from_int(&self, value: i32) -> Self::Element {
         let mut data = Vec::with_capacity_in(1, self.allocator.clone());
-        data.push(value.unsigned_abs() as u64);
+        if value != 0 {
+            data.push(value.unsigned_abs() as u64);
+        }
         RustBigInt(value < 0, data)
     }
 
@@ -211,19 +215,24 @@ impl<A: Allocator + Send + Sync + Clone> RingBase for RustBigIntRingBase<A> {
         }
     }
 
-    fn is_zero(&self, value: &Self::Element) -> bool { effective_length(&value.1) == 0 }
-
-    fn is_one(&self, value: &Self::Element) -> bool {
-        value.0 == false && effective_length(&value.1) == 1 && value.1[0] == 1
+    fn is_zero(&self, val: &Self::Element) -> bool {
+        debug_assert!(val.1.len() == 0 || *val.1.last().unwrap() != 0);
+        val.1.len() == 0
     }
 
-    fn is_neg_one(&self, value: &Self::Element) -> bool {
-        value.0 == true && effective_length(&value.1) == 1 && value.1[0] == 1
+    fn is_one(&self, val: &Self::Element) -> bool {
+        debug_assert!(val.1.len() == 0 || *val.1.last().unwrap() != 0);
+        val.0 == false && val.1.len() == 1 && val.1[0] == 1
+    }
+
+    fn is_neg_one(&self, val: &Self::Element) -> bool {
+        debug_assert!(val.1.len() == 0 || *val.1.last().unwrap() != 0);
+        val.0 == true && val.1.len() == 1 && val.1[0] == 1
     }
 
     fn fmt_el_within<'a>(
         &self,
-        value: &Self::Element,
+        val: &Self::Element,
         out: &mut std::fmt::Formatter<'a>,
         _: EnvBindingStrength,
     ) -> std::fmt::Result {
@@ -231,11 +240,12 @@ impl<A: Allocator + Send + Sync + Clone> RingBase for RustBigIntRingBase<A> {
         const BIG_POWER_TEN_ZEROS: usize = 19;
         const BIG_POWER_TEN: u64 = 10u64.pow(BIG_POWER_TEN_ZEROS as u32);
 
-        if value.0 {
+        if val.0 {
             write!(out, "-")?;
         }
-        let mut copy = value.clone();
-        let mut remainders: Vec<u64> = Vec::with_capacity(effective_length(&value.1) * u64::BITS as usize / 3);
+        let mut copy = val.clone();
+        debug_assert!(val.1.len() == 0 || *val.1.last().unwrap() != 0);
+        let mut remainders: Vec<u64> = Vec::with_capacity(val.1.len() * u64::BITS as usize / 3);
         while !self.is_zero(&copy) {
             let rem = bigint_div_small(&mut copy.1, BIG_POWER_TEN);
             remainders.push(rem);
@@ -284,6 +294,7 @@ macro_rules! specialize_int_cast {
                     let value = <_ as Into<i128>>::into(value).checked_abs().map(|x| x as u128).unwrap_or(1 << (u128::BITS - 1));
                     let mut result = Vec::with_capacity_in(2, self.allocator.clone());
                     result.extend([(value & ((1 << u64::BITS) - 1)) as u64, (value >> u64::BITS) as u64].into_iter());
+                    truncate_zeros(&mut result);
                     RustBigInt(negative, result)
                 }
             }
@@ -399,9 +410,9 @@ impl<A: Allocator + Send + Sync + Clone> PrincipalIdealRing for RustBigIntRingBa
                 let b_shift = min(i_b - 31, a_shift);
                 let quo = get_abs_head_bits(&a, a_shift) / (get_abs_head_bits(&b, b_shift) + 1);
 
-                a = self.fma_i64_with_shift(&b, -quo, a, (a_shift - b_shift).try_into().unwrap());
-                sa = self.fma_i64_with_shift(&sb, -quo, sa, (a_shift - b_shift).try_into().unwrap());
-                ta = self.fma_i64_with_shift(&tb, -quo, ta, (a_shift - b_shift).try_into().unwrap());
+                a = self.fma_i64_shift(&b, -quo, a, (a_shift - b_shift).try_into().unwrap());
+                sa = self.fma_i64_shift(&sb, -quo, sa, (a_shift - b_shift).try_into().unwrap());
+                ta = self.fma_i64_shift(&tb, -quo, ta, (a_shift - b_shift).try_into().unwrap());
 
                 debug_assert!(self.eq_el(&a, &self.add(self.mul_ref(&sa, lhs), self.mul_ref(&ta, rhs))));
                 debug_assert!(self.eq_el(&b, &self.add(self.mul_ref(&sb, lhs), self.mul_ref(&tb, rhs))));
@@ -514,7 +525,7 @@ impl<A: Allocator + Send + Sync + Clone> PrincipalIdealRing for RustBigIntRingBa
                 let a_shift = i_a - 62;
                 let b_shift = min(i_b - 31, a_shift);
                 let quo = get_abs_head_bits(&a, a_shift) / (get_abs_head_bits(&b, b_shift) + 1);
-                a = self.fma_i64_with_shift(&b, -quo, a, (a_shift - b_shift).try_into().unwrap());
+                a = self.fma_i64_shift(&b, -quo, a, (a_shift - b_shift).try_into().unwrap());
             } else {
                 let shift = max(i_a, i_b) - 62;
                 let a_head = get_abs_head_bits(&a, shift);
@@ -577,9 +588,10 @@ impl<A: Allocator + Send + Sync + Clone> EuclideanRing for RustBigIntRingBase<A>
 }
 
 impl<A: Allocator + Send + Sync + Clone> HashableElRing for RustBigIntRingBase<A> {
-    fn hash<H: std::hash::Hasher>(&self, el: &Self::Element, h: &mut H) {
-        for i in 0..effective_length(&el.1) {
-            h.write_u64(el.1[i])
+    fn hash<H: std::hash::Hasher>(&self, val: &Self::Element, h: &mut H) {
+        debug_assert!(val.1.len() == 0 || *val.1.last().unwrap() != 0);
+        for i in 0..val.1.len() {
+            h.write_u64(val.1[i])
         }
     }
 }
@@ -631,6 +643,7 @@ impl<A: Allocator + Send + Sync + Clone> SerializableElementRing for RustBigIntR
                     result_data.push(u64::from_le_bytes(std::array::from_fn(|i| {
                         if i >= last.len() { 0 } else { last[i] }
                     })));
+                    truncate_zeros(&mut result_data);
                     return result_data;
                 }
             })?;
@@ -638,21 +651,21 @@ impl<A: Allocator + Send + Sync + Clone> SerializableElementRing for RustBigIntR
         }
     }
 
-    fn serialize<S>(&self, el: &Self::Element, serializer: S) -> Result<S::Ok, S::Error>
+    fn serialize<S>(&self, val: &Self::Element, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         if serializer.is_human_readable() {
-            SerializableNewtypeStruct::new("BigInt", format!("{}", RingRef::from(self).formatted_el(el)).as_str())
+            SerializableNewtypeStruct::new("BigInt", format!("{}", RingRef::from(self).formatted_el(val)).as_str())
                 .serialize(serializer)
         } else {
-            let len = effective_length(&el.1);
-            let mut data = Vec::with_capacity_in(len * size_of::<u64>(), &self.allocator);
-            for digit in &el.1 {
+            debug_assert!(val.1.len() == 0 || *val.1.last().unwrap() != 0);
+            let mut data = Vec::with_capacity_in(val.1.len() * size_of::<u64>(), &self.allocator);
+            for digit in &val.1 {
                 data.extend(digit.to_le_bytes().into_iter());
             }
             let mut seq = serializer.serialize_tuple(2)?;
-            seq.serialize_element(&self.is_neg(el))?;
+            seq.serialize_element(&self.is_neg(val))?;
             seq.serialize_element(serde_bytes::Bytes::new(&data[..]))?;
             return seq.end();
         }
@@ -681,7 +694,7 @@ impl<A: Allocator + Send + Sync + Clone> CanHomFrom<StaticRingBase<i64>> for Rus
         summand: RustBigInt<A>,
         (): &(),
     ) -> RustBigInt<A> {
-        self.fma_i64_with_shift(lhs, *rhs, summand, 0)
+        self.fma_i64_shift(lhs, *rhs, summand, 0)
     }
 
     fn mul_assign_map_in(
@@ -701,20 +714,21 @@ impl<A: Allocator + Send + Sync + Clone> CanHomFrom<StaticRingBase<i64>> for Rus
         rhs: &<StaticRingBase<i64> as RingBase>::Element,
         (): &(),
     ) {
-        core_fma_small_ref_snd(&mut lhs.1, rhs.unsigned_abs() as u64, &[], 0);
+        bigint_mul_small(&mut lhs.1, rhs.unsigned_abs() as u64);
         lhs.0 ^= *rhs < 0;
     }
 }
 
 impl<A: Allocator + Send + Sync + Clone> IntegerRing for RustBigIntRingBase<A> {
-    fn to_float_approx(&self, value: &Self::Element) -> f64 {
-        let sign = if value.0 { -1.0 } else { 1.0 };
-        match effective_length(&value.1) {
+    fn to_float_approx(&self, val: &Self::Element) -> f64 {
+        let sign = if val.0 { -1.0 } else { 1.0 };
+        debug_assert!(val.1.len() == 0 || *val.1.last().unwrap() != 0);
+        match val.1.len() {
             0 => 0.0,
-            1 => value.1[0] as f64 * sign,
+            1 => val.1[0] as f64 * sign,
             l => {
-                (value.1[l - 1] as f64 * 2.0f64.powi(((l - 1) * u64::BITS as usize).try_into().unwrap())
-                    + value.1[l - 2] as f64 * 2.0f64.powi(((l - 2) * u64::BITS as usize).try_into().unwrap()))
+                (val.1[l - 1] as f64 * 2.0f64.powi(((l - 1) * u64::BITS as usize).try_into().unwrap())
+                    + val.1[l - 2] as f64 * 2.0f64.powi(((l - 2) * u64::BITS as usize).try_into().unwrap()))
                     * sign
             }
         }
@@ -756,9 +770,10 @@ impl<A: Allocator + Send + Sync + Clone> IntegerRing for RustBigIntRingBase<A> {
         }
     }
 
-    fn abs_highest_set_bit(&self, value: &Self::Element) -> Option<usize> {
-        let block = effective_length(&value.1).checked_sub(1)?;
-        Some(block * u64::BITS as usize + u64::BITS as usize - value.1[block].leading_zeros() as usize - 1)
+    fn abs_highest_set_bit(&self, val: &Self::Element) -> Option<usize> {
+        debug_assert!(val.1.len() == 0 || *val.1.last().unwrap() != 0);
+        let block = val.1.len().checked_sub(1)?;
+        Some(block * u64::BITS as usize + u64::BITS as usize - val.1[block].leading_zeros() as usize - 1)
     }
 
     fn euclidean_div_pow_2(&self, value: &mut Self::Element, power: usize) { bigint_rshift(&mut value.1, power); }
@@ -777,6 +792,7 @@ impl<A: Allocator + Send + Sync + Clone> IntegerRing for RustBigIntRingBase<A> {
             let last = rng() & 1u64.overflowing_shl(in_block as u32).0.overflowing_sub(1).0;
             result.extend((0..blocks).map(|_| rng()).chain(std::iter::once(last)));
         }
+        truncate_zeros(&mut result);
         return RustBigInt(false, result);
     }
 

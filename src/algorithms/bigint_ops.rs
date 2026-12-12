@@ -1,7 +1,6 @@
 use core::fmt;
 use std::alloc::Allocator;
 use std::cmp::{Ordering, max};
-use std::iter::repeat;
 
 use serde::Deserializer;
 use serde::de::{self, DeserializeSeed, Visitor};
@@ -11,210 +10,212 @@ use crate::seq::*;
 
 type BlockInt = u64;
 type DoubleBlockInt = u128;
-const BLOCK_BITS: u32 = u64::BITS;
+const BLOCK_BITS: usize = u64::BITS as usize;
 
+#[inline(always)]
 fn expand<A: Allocator>(x: &mut Vec<BlockInt, A>, len: usize) {
     if len > x.len() {
         x.resize(len, 0)
     }
 }
 
+#[inline(always)]
+fn split_block(x: DoubleBlockInt) -> (BlockInt, BlockInt) {
+    ((x % (1 << BLOCK_BITS)) as BlockInt, (x / (1 << BLOCK_BITS)) as BlockInt)
+}
+
+#[inline(always)]
+fn effective_length(data: &[BlockInt]) -> usize {
+    let mut last_entry = data.len() as isize - 1;
+    while last_entry >= 0 && data[last_entry as usize] == 0 {
+        last_entry -= 1;
+    }
+    return (last_entry + 1) as usize;
+}
+
 #[stability::unstable(feature = "enable")]
-#[inline(always)]
-pub fn effective_length(x: &[BlockInt]) -> usize {
-    for i in (0..x.len()).rev() {
-        if x[i] != 0 {
-            return i + 1;
-        }
+pub fn truncate_zeros<A: Allocator>(data: &mut Vec<BlockInt, A>) {
+    let mut last_entry = data.len() as isize - 1;
+    while last_entry >= 0 && data[last_entry as usize] == 0 {
+        last_entry -= 1;
     }
-    return 0;
+    data.truncate((last_entry + 1) as usize);
 }
 
-/// Computes `summand = lhs * factor * 2**shift + summand`.
-///
-/// This should be inlined, as it is often used with some parameters
-/// set to fixed values, and the compiler can do significant optimizations
-/// in these cases.
-///
-/// This function does not truncate the resulting vector.
-#[inline(always)]
-fn core_fma_small_ref_fst<A: Allocator>(lhs: &[BlockInt], factor: BlockInt, summand: &mut Vec<u64, A>, shift: u32) {
-    let block_offset = (shift / BLOCK_BITS) as usize;
-    let remaining_shift = shift % BLOCK_BITS;
+/// The core function, which computes `summand +/-= lhs * factor * 2**(intra_shift + block_shift *
+/// BLOCK_BITS)`. This is a macro instead of standalone function, since the compiler previously
+/// didn't always inline it properly. However, inlining is crucial so that unused parameters and
+/// addition/subtracting case distinctions get optimized away; otherwise, the performance degrades
+/// badly.
+macro_rules! fma_small_impl {
+    ($summand:expr, $operand:expr, $factor:expr, $block_shift:expr, $intra_shift:expr, $sub:literal, $truncate:literal) => {
+        #[allow(unused_results)]
+        {
+            let operand = $operand;
+            let factor = $factor;
+            let summand = $summand;
+            let block_shift = $block_shift;
+            let intra_shift = $intra_shift;
+            let keep_bits = BLOCK_BITS - intra_shift;
+            let mut result_negative = false;
 
-    let mut implementation = || {
-        // a little trick: using `wrapping_sub` will result in an out-of-bounds index if
-        // signed arithmetic would result in a negative index
-        assert!(lhs.len() as u128 + block_offset as u128 + 1 < usize::MAX as u128);
-        let lhs_shifted_block = |i: usize| {
-            (*lhs.get(i.wrapping_sub(block_offset)).unwrap_or(&0) << remaining_shift)
-                | lhs
-                    .get(i.wrapping_sub(block_offset + 1))
-                    .unwrap_or(&0)
-                    .checked_shr(BLOCK_BITS - remaining_shift)
-                    .unwrap_or(0)
-        };
+            expand(&mut *summand, operand.len() + block_shift + 2);
+            assert!(summand.len() >= operand.len() + block_shift + 2);
 
-        let lhs_len = effective_length(lhs.as_ref());
-        if factor == 0 || lhs_len == 0 {
-            return;
+            let add_with_carry = |summand_i: BlockInt, add_now: BlockInt, carry: bool| {
+                if $sub {
+                    summand_i.borrowing_sub(add_now, carry)
+                } else {
+                    summand_i.carrying_add(add_now, carry)
+                }
+            };
+
+            let mut mul_carry: BlockInt = 0;
+            // the bits of the previous block of `operand * factor` that were shifted out of it;
+            // they occupy only the lowest `intra_shift` bits, so they can be combined with the
+            // current block via `|` without overflow
+            let mut shifted_out: BlockInt = 0;
+            // carry resp. borrow bit of the addition resp. subtraction
+            let mut overflow = false;
+
+            for (operand_i, summand_i) in operand.iter().zip(&mut summand[block_shift..]) {
+                let (add, new_mul_carry) =
+                    split_block(*operand_i as DoubleBlockInt * factor as DoubleBlockInt + mul_carry as DoubleBlockInt);
+                mul_carry = new_mul_carry;
+                let add_now = (add << intra_shift) | shifted_out;
+                shifted_out = if intra_shift > 0 { add >> keep_bits } else { 0 };
+                (*summand_i, overflow) = add_with_carry(*summand_i, add_now, overflow);
+            }
+
+            let tail = &mut summand[(operand.len() + block_shift)..];
+            assert!(tail.len() >= 2);
+            let add_now = (mul_carry << intra_shift) | shifted_out;
+            (tail[0], overflow) = add_with_carry(tail[0], add_now, overflow);
+            let add_now = if intra_shift > 0 { mul_carry >> keep_bits } else { 0 };
+            (tail[1], overflow) = add_with_carry(tail[1], add_now, overflow);
+            for summand_i in &mut tail[2..] {
+                if !overflow {
+                    break;
+                }
+                (*summand_i, overflow) = add_with_carry(*summand_i, 0, overflow);
+            }
+            if overflow {
+                if $sub {
+                    summand.iter_mut().for_each(|x| *x = !*x);
+                    bigint_add_small(summand, 1, 0);
+                    result_negative = true;
+                } else {
+                    expand(summand, summand.len() + 1);
+                    *summand.last_mut().unwrap() = 1;
+                }
+            }
+            if $truncate {
+                truncate_zeros(summand);
+            }
+            result_negative
         }
-        let up_to = max(lhs_len + block_offset + 1, effective_length(summand));
-        summand.truncate(up_to + 1);
-        expand(summand, up_to + 1);
-        let mut buffer: u64 = 0;
-        for i in block_offset..(up_to + 1) {
-            let prod = lhs_shifted_block(i) as u128 * factor as u128 + buffer as u128 + summand[i] as u128;
-            summand[i] = (prod & ((1u128 << BLOCK_BITS) - 1)) as u64;
-            buffer = (prod >> BLOCK_BITS) as u64;
-        }
-        debug_assert!(summand.len() <= effective_length(&summand) + 2);
-        debug_assert_eq!(0, buffer);
     };
-
-    // allow the compiler to produce specialized code for the case remaining_shift == 0
-    if remaining_shift == 0 {
-        implementation();
-    } else {
-        implementation();
-    }
-}
-
-/// Computes `lhs = lhs * factor * 2**shift + summand`
-///
-/// This should be inlined, as it is often used with some parameters
-/// set to fixed values, and the compiler can do significant optimizations
-/// in these cases.
-///
-/// This function does not truncate the resulting vector.
-#[inline(always)]
-pub fn core_fma_small_ref_snd<A: Allocator>(lhs: &mut Vec<u64, A>, factor: BlockInt, summand: &[u64], shift: u32) {
-    let block_offset = (shift / BLOCK_BITS) as usize;
-    let remaining_shift = shift % BLOCK_BITS;
-
-    let mut implementation = || {
-        // a little trick: using `wrapping_sub` will result in an out-of-bounds index if
-        // signed arithmetic would result in a negative index
-        assert!(lhs.len() as u128 + block_offset as u128 + 1 < usize::MAX as u128);
-
-        let lhs_len = effective_length(lhs.as_ref());
-        if factor == 0 || lhs_len == 0 {
-            lhs.clear();
-            lhs.extend(summand.iter().copied());
-            return;
-        }
-        let up_to = max(lhs_len + block_offset + 1, effective_length(summand));
-        _ = lhs.splice(0..0, summand.iter().copied().chain(repeat(0)).take(block_offset));
-        expand(lhs, up_to + 1);
-        let mut buffer: u64 = 0;
-        let mut shift_buffer: u64 = 0;
-        for i in block_offset..(up_to + 1) {
-            let prod = (((lhs[i] as u64) << remaining_shift) + shift_buffer) as u128 * factor as u128
-                + buffer as u128
-                + *summand.get(i).unwrap_or(&0) as u128;
-            shift_buffer = lhs[i].checked_shr(BLOCK_BITS - remaining_shift).unwrap_or(0);
-            lhs[i] = (prod & ((1u128 << BLOCK_BITS) - 1)) as u64;
-            buffer = (prod >> BLOCK_BITS) as u64;
-        }
-        debug_assert!(lhs.len() <= effective_length(&lhs) + 2);
-        debug_assert_eq!(0, buffer);
+    ($summand:expr, $operand:expr, $factor:expr, $block_shift:expr, $intra_shift:expr, $sub:literal) => {
+        fma_small_impl!($summand, $operand, $factor, $block_shift, $intra_shift, $sub, true)
     };
-
-    // allow the compiler to produce specialized code for the case remaining_shift == 0
-    if remaining_shift == 0 {
-        implementation()
-    } else {
-        implementation()
-    }
 }
 
-/// Computes `summand = summand - rhs * factor * 2**shift`.
-///
-/// If `rhs * factor * 2**shift > summand`, the function returns `Err(())`
-/// and sets `summand` to be `rhs * factor * 2**shift - summand`.
-///
-/// This should be inlined, as it is often used with some parameters
-/// set to fixed values, and the compiler can do significant optimizations
-/// in these cases.
-///
-/// This function does not truncate the resulting vector.
-#[inline(always)]
-fn core_fms_small_ref_fst<A: Allocator>(
-    rhs: &[BlockInt],
-    factor: BlockInt,
+#[stability::unstable(feature = "enable")]
+pub fn bigint_add<A: Allocator>(summand: &mut Vec<u64, A>, operand: &[BlockInt], block_shift: usize) {
+    fma_small_impl!(summand, operand, 1, block_shift, 0, false);
+}
+
+#[stability::unstable(feature = "enable")]
+pub fn bigint_fma_small<A: Allocator>(
     summand: &mut Vec<u64, A>,
-    shift: u32,
-) -> Result<(), ()> {
-    let block_offset = (shift / BLOCK_BITS) as usize;
-    let remaining_shift = shift % BLOCK_BITS;
+    operand: &[BlockInt],
+    factor: BlockInt,
+    block_shift: usize,
+) {
+    fma_small_impl!(summand, operand, factor, block_shift, 0, false);
+}
 
-    let mut implementation = || {
-        // a little trick: using `wrapping_sub` will result in an out-of-bounds index if
-        // signed arithmetic would result in a negative index
-        assert!(rhs.len() as u128 + block_offset as u128 + 1 < usize::MAX as u128);
-        let rhs_shifted_block = |i: usize| {
-            (*rhs.get(i.wrapping_sub(block_offset)).unwrap_or(&0) << remaining_shift)
-                | rhs
-                    .get(i.wrapping_sub(block_offset + 1))
-                    .unwrap_or(&0)
-                    .checked_shr(BLOCK_BITS - remaining_shift)
-                    .unwrap_or(0)
-        };
-
-        let up_to = max(
-            effective_length(rhs.as_ref()) + block_offset + 1,
-            effective_length(summand),
-        );
-        summand.truncate(up_to + 1);
-        expand(summand, up_to + 1);
-        let mut buffer: u64 = 0;
-        for i in block_offset..(up_to + 1) {
-            let value =
-                (summand[i] as u128).wrapping_sub(buffer as u128 + rhs_shifted_block(i) as u128 * factor as u128);
-            summand[i] = (value & ((1u128 << BLOCK_BITS) - 1)) as u64;
-            buffer = -((value >> BLOCK_BITS) as u64 as i64) as u64;
-        }
-        if buffer == 0 {
-            return Ok(());
-        } else {
-            debug_assert!(buffer == 1);
-            summand.iter_mut().for_each(|x| *x = !*x);
-            bigint_add_small(summand, 1);
-            return Err(());
-        }
-    };
-
-    // allow the compiler to produce specialized code for the case remaining_shift == 0
-    if factor == 0 {
-        Ok(())
-    } else if remaining_shift == 0 {
-        implementation()
-    } else {
-        implementation()
-    }
+fn bigint_fma_small_notruncate<A: Allocator>(
+    summand: &mut Vec<u64, A>,
+    operand: &[BlockInt],
+    factor: BlockInt,
+    block_shift: usize,
+) {
+    fma_small_impl!(summand, operand, factor, block_shift, 0, false, false);
 }
 
 #[stability::unstable(feature = "enable")]
-#[instrument(skip_all, level = "trace")]
-pub fn bigint_add_small<A: Allocator>(lhs: &mut Vec<BlockInt, A>, rhs: BlockInt) {
-    if lhs.len() > 0 {
-        let (sum, mut buffer) = lhs[0].overflowing_add(rhs);
-        *lhs.at_mut(0) = sum;
-        let mut i = 1;
-        while buffer {
-            expand(lhs, i + 1);
-            let (sum, overflow) = lhs[i].overflowing_add(1);
-            buffer = overflow;
-            *lhs.at_mut(i) = sum;
-            i += 1;
-        }
-    } else {
-        expand(lhs, 1);
-        *lhs.at_mut(0) = rhs;
-    }
+pub fn bigint_add_shift<A: Allocator>(summand: &mut Vec<u64, A>, operand: &[BlockInt], shift: usize) {
+    let block_shift = shift / BLOCK_BITS;
+    let intra_shift = shift % BLOCK_BITS;
+    fma_small_impl!(summand, operand, 1, block_shift, intra_shift, false);
 }
+
 #[stability::unstable(feature = "enable")]
-#[instrument(skip_all, level = "trace")]
+pub fn bigint_fma_small_shift<A: Allocator>(
+    summand: &mut Vec<u64, A>,
+    operand: &[BlockInt],
+    factor: BlockInt,
+    shift: usize,
+) {
+    let block_shift = shift / BLOCK_BITS;
+    let intra_shift = shift % BLOCK_BITS;
+    fma_small_impl!(summand, operand, factor, block_shift, intra_shift, false);
+}
+
+#[stability::unstable(feature = "enable")]
+pub fn bigint_sub<A: Allocator>(summand: &mut Vec<u64, A>, operand: &[BlockInt], block_shift: usize) -> bool {
+    fma_small_impl!(summand, operand, 1, block_shift, 0, true)
+}
+
+fn bigint_sub_notruncate<A: Allocator>(summand: &mut Vec<u64, A>, operand: &[BlockInt], block_shift: usize) -> bool {
+    fma_small_impl!(summand, operand, 1, block_shift, 0, true, false)
+}
+
+#[stability::unstable(feature = "enable")]
+pub fn bigint_fms_small<A: Allocator>(
+    summand: &mut Vec<u64, A>,
+    operand: &[BlockInt],
+    factor: BlockInt,
+    block_shift: usize,
+) -> bool {
+    fma_small_impl!(summand, operand, factor, block_shift, 0, true)
+}
+
+fn bigint_fms_small_notruncate<A: Allocator>(
+    summand: &mut Vec<u64, A>,
+    operand: &[BlockInt],
+    factor: BlockInt,
+    block_shift: usize,
+) -> bool {
+    fma_small_impl!(summand, operand, factor, block_shift, 0, true, false)
+}
+
+#[stability::unstable(feature = "enable")]
+pub fn bigint_sub_shift<A: Allocator>(summand: &mut Vec<u64, A>, operand: &[BlockInt], shift: usize) -> bool {
+    let block_shift = shift / BLOCK_BITS;
+    let intra_shift = shift % BLOCK_BITS;
+    fma_small_impl!(summand, operand, 1, block_shift, intra_shift, true)
+}
+
+#[stability::unstable(feature = "enable")]
+pub fn bigint_fms_small_shift<A: Allocator>(
+    summand: &mut Vec<u64, A>,
+    operand: &[BlockInt],
+    factor: BlockInt,
+    shift: usize,
+) -> bool {
+    let block_shift = shift / BLOCK_BITS;
+    let intra_shift = shift % BLOCK_BITS;
+    fma_small_impl!(summand, operand, factor, block_shift, intra_shift, true)
+}
+
+#[stability::unstable(feature = "enable")]
+pub fn bigint_add_small<A: Allocator>(lhs: &mut Vec<BlockInt, A>, rhs: BlockInt, block_shift: usize) {
+    fma_small_impl!(lhs, [rhs], 1, block_shift, 0, false);
+}
+
+#[stability::unstable(feature = "enable")]
 pub fn bigint_cmp(lhs: &[BlockInt], rhs: &[BlockInt]) -> Ordering {
     let llen = effective_length(lhs);
     let rlen = effective_length(rhs);
@@ -246,118 +247,73 @@ pub fn bigint_cmp_small(lhs: &[BlockInt], rhs: DoubleBlockInt) -> Ordering {
 }
 
 #[stability::unstable(feature = "enable")]
-#[instrument(skip_all, level = "trace")]
-pub fn bigint_add<A: Allocator>(lhs: &mut Vec<BlockInt, A>, rhs: &[BlockInt], shift: u32) {
-    core_fma_small_ref_fst(rhs, 1, lhs, shift);
-    let new_len = effective_length(&lhs);
-    lhs.truncate(new_len);
+pub fn bigint_mul_small<A: Allocator>(lhs: &mut Vec<BlockInt, A>, factor: BlockInt) {
+    let mut buffer = 0;
+    let len = lhs.len();
+    expand(lhs, lhs.len() + 1);
+    for i in 0..len {
+        let (new_value, new_buffer) =
+            split_block(lhs[i] as DoubleBlockInt * factor as DoubleBlockInt + buffer as DoubleBlockInt);
+        lhs[i] = new_value;
+        buffer = new_buffer;
+    }
+    lhs[len] = buffer;
+    truncate_zeros(lhs);
 }
 
-/// Calculate lhs -= rhs * 2**shift
-///
-/// If `rhs * 2**shift > lhs`, the function returns `Err(())`
-/// and sets `summand` to `rhs * 2**shift - lhs`.
 #[stability::unstable(feature = "enable")]
-#[instrument(skip_all, level = "trace")]
-pub fn bigint_sub<A: Allocator>(lhs: &mut Vec<BlockInt, A>, rhs: &[BlockInt], shift: u32) -> Result<(), ()> {
-    let result = core_fms_small_ref_fst(rhs, 1, lhs, shift);
-    let new_len = effective_length(&lhs);
-    lhs.truncate(new_len);
-    return result;
+pub fn bigint_lshift<A: Allocator>(lhs: &mut Vec<BlockInt, A>, power: usize) {
+    let block_shift = power / BLOCK_BITS;
+    let intra_shift = power % BLOCK_BITS;
+    let kept = BLOCK_BITS - intra_shift;
+
+    if intra_shift > 0 {
+        let mut buffer = 0;
+        let len = lhs.len();
+        expand(lhs, lhs.len() + 1 + block_shift);
+        for i in 0..len {
+            let new_value = buffer | (lhs[i] << intra_shift);
+            buffer = lhs[i] >> kept;
+            lhs[i] = new_value;
+        }
+        lhs[len] = buffer;
+    }
+    _ = lhs.splice(0..0, (0..block_shift).map(|_| 0));
+    truncate_zeros(lhs);
 }
 
-/// Computes `summand = lhs * factor * 2**shift + summand`
 #[stability::unstable(feature = "enable")]
-#[instrument(skip_all, level = "trace")]
-pub fn bigint_fma_small_ref_fst<A: Allocator>(
-    lhs: &[BlockInt],
-    factor: BlockInt,
-    summand: &mut Vec<u64, A>,
-    shift: u32,
-) {
-    core_fma_small_ref_fst(lhs, factor, summand, shift);
-    let new_len = effective_length(&summand);
-    summand.truncate(new_len);
-}
-
-/// Computes `lhs = lhs * factor * 2**shift + summand`
-#[stability::unstable(feature = "enable")]
-#[instrument(skip_all, level = "trace")]
-pub fn bigint_fma_small_ref_snd<A: Allocator>(lhs: &mut Vec<u64, A>, factor: BlockInt, summand: &[u64], shift: u32) {
-    core_fma_small_ref_snd(lhs, factor, summand, shift);
-    let new_len = effective_length(&lhs);
-    lhs.truncate(new_len);
-}
-
-/// Computes `summand = summand - rhs * factor * 2**shift`
-///
-/// If `rhs * factor * 2**shift > summand`, the function returns `Err(())`
-/// and sets `summand` to be `rhs * factor * 2**shift - summand`.
-#[stability::unstable(feature = "enable")]
-#[instrument(skip_all, level = "trace")]
-pub fn bigint_fms_small_ref_fst<A: Allocator>(
-    rhs: &[BlockInt],
-    factor: BlockInt,
-    summand: &mut Vec<u64, A>,
-    shift: u32,
-) -> Result<(), ()> {
-    let result = core_fms_small_ref_fst(rhs, factor, summand, shift);
-    let new_len = effective_length(&summand);
-    summand.truncate(new_len);
-    return result;
-}
-
-/// Computes `lhs := lhs << power`
-#[stability::unstable(feature = "enable")]
-#[instrument(skip_all, level = "trace")]
-pub fn bigint_lshift<A: Allocator>(lhs: &mut Vec<BlockInt, A>, power: u32) {
-    core_fma_small_ref_snd(lhs, 1, &[], power);
-}
-
-/// Computes `lhs := lhs >> power`
-#[stability::unstable(feature = "enable")]
-#[instrument(skip_all, level = "trace")]
 pub fn bigint_rshift<A: Allocator>(lhs: &mut Vec<BlockInt, A>, power: usize) {
-    let shift: u32 = power.try_into().unwrap();
-    let block_offset = (shift / BLOCK_BITS) as usize;
-    let remaining_shift = shift % BLOCK_BITS;
-    let lhs_len = effective_length(lhs);
-    if lhs_len <= block_offset {
-        lhs.clear();
-        return;
-    }
+    let block_shift = power / BLOCK_BITS;
+    let intra_shift = power % BLOCK_BITS;
+    let kept = BLOCK_BITS - intra_shift;
 
-    for i in 0..(lhs_len - block_offset) {
-        lhs[i] = (lhs[i + block_offset] >> remaining_shift)
-            | lhs
-                .get(i + block_offset + 1)
-                .unwrap_or(&0)
-                .checked_shl(BLOCK_BITS - remaining_shift)
-                .unwrap_or(0)
+    _ = lhs.drain(0..usize::min(block_shift, lhs.len()));
+    if intra_shift > 0 {
+        let mut buffer = 0;
+        let len = lhs.len();
+        for i in (0..len).rev() {
+            let new_value = buffer | (lhs[i] >> intra_shift);
+            buffer = lhs[i] << kept;
+            lhs[i] = new_value;
+        }
     }
-    lhs.truncate(lhs_len - block_offset);
+    truncate_zeros(lhs);
 }
 
 /// Computes `summand + lhs * rhs`
 #[stability::unstable(feature = "enable")]
 #[instrument(skip_all, level = "trace")]
 pub fn bigint_fma<A: Allocator>(lhs: &[BlockInt], rhs: &[BlockInt], mut summand: Vec<BlockInt, A>) -> Vec<BlockInt, A> {
-    summand.resize(
-        max(
-            effective_length(lhs) + effective_length(rhs),
-            effective_length(summand.as_ref()),
-        ),
-        0,
-    );
+    expand(&mut summand, lhs.len() + rhs.len() + 1);
     for i in 0..effective_length(rhs) {
-        core_fma_small_ref_fst(lhs, rhs[i], &mut summand, BLOCK_BITS * i as u32);
+        bigint_fma_small_notruncate(&mut summand, lhs, rhs[i], i);
     }
-    summand.truncate(effective_length(&summand));
+    truncate_zeros(&mut summand);
     return summand;
 }
 
 /// Same as division_step, but for self_high == rhs_high == d
-#[instrument(skip_all, level = "trace")]
 fn division_step_last<A: Allocator>(lhs: &mut Vec<BlockInt, A>, rhs: &[BlockInt], d: usize) -> u64 {
     assert!(lhs[d] != 0);
     assert!(rhs[d] != 0);
@@ -367,25 +323,21 @@ fn division_step_last<A: Allocator>(lhs: &mut Vec<BlockInt, A>, rhs: &[BlockInt]
 
     if rhs_high_blocks == u128::MAX {
         if bigint_cmp(lhs, rhs) != Ordering::Less {
-            let sub_result = bigint_sub(lhs, rhs, 0);
-            debug_assert!(sub_result.is_ok());
+            assert!(!bigint_sub_notruncate(lhs, rhs, 0));
             return 1;
         } else {
             return 0;
         }
     } else {
         let mut quotient = (self_high_blocks / (rhs_high_blocks + 1)) as u64;
-        let sub_result = core_fms_small_ref_fst(rhs, quotient, lhs, 0);
-        debug_assert!(sub_result.is_ok());
+        assert!(!bigint_fms_small_notruncate(lhs, rhs, quotient, 0));
 
         if bigint_cmp(lhs.as_ref(), rhs.as_ref()) != Ordering::Less {
-            let sub_result = core_fms_small_ref_fst(rhs, 1, lhs, 0);
-            debug_assert!(sub_result.is_ok());
+            assert!(!bigint_sub_notruncate(lhs, rhs, 0));
             quotient += 1;
         }
         if bigint_cmp(lhs.as_ref(), rhs.as_ref()) != Ordering::Less {
-            let sub_result = core_fms_small_ref_fst(rhs, 1, lhs, 0);
-            debug_assert!(sub_result.is_ok());
+            assert!(!bigint_sub_notruncate(lhs, rhs, 0));
             quotient += 1;
         }
 
@@ -400,7 +352,6 @@ fn division_step_last<A: Allocator>(lhs: &mut Vec<BlockInt, A>, rhs: &[BlockInt]
 /// where the return value is (u, l, k)
 ///
 /// Complexity O(log(n))
-#[instrument(skip_all, level = "trace")]
 fn division_step<A: Allocator>(
     lhs: &mut Vec<BlockInt, A>,
     rhs: &[BlockInt],
@@ -432,15 +383,13 @@ fn division_step<A: Allocator>(
         if rhs_high_blocks != DoubleBlockInt::MAX && lhs_high_blocks >= (rhs_high_blocks + 1) {
             let mut quotient = (lhs_high_blocks / (rhs_high_blocks + 1)) as u64;
             debug_assert!(quotient != 0);
-            let sub_result = core_fms_small_ref_fst(rhs, quotient, lhs, BLOCK_BITS * (lhs_high - rhs_high) as u32);
-            debug_assert!(sub_result.is_ok());
+            assert!(!bigint_fms_small_notruncate(lhs, rhs, quotient, lhs_high - rhs_high));
 
             let lhs_high_blocks =
                 ((lhs[lhs_high] as DoubleBlockInt) << BLOCK_BITS) | (lhs[lhs_high - 1] as DoubleBlockInt);
 
             if lhs_high_blocks > rhs_high_blocks {
-                let sub_result = core_fms_small_ref_fst(rhs, 1, lhs, BLOCK_BITS * (lhs_high - rhs_high) as u32);
-                debug_assert!(sub_result.is_ok());
+                assert!(!bigint_sub_notruncate(lhs, rhs, lhs_high - rhs_high));
                 quotient += 1;
             }
             result_upper = quotient;
@@ -458,12 +407,15 @@ fn division_step<A: Allocator>(
 
         if lhs[lhs_high] != 0 {
             let mut quotient = (lhs_high_blocks / (rhs_high_block + 1)) as BlockInt;
-            let sub_result = core_fms_small_ref_fst(rhs, quotient, lhs, BLOCK_BITS * (lhs_high - rhs_high - 1) as u32);
-            debug_assert!(sub_result.is_ok());
+            assert!(!bigint_fms_small_notruncate(
+                lhs,
+                rhs,
+                quotient,
+                lhs_high - rhs_high - 1
+            ));
 
             if lhs[lhs_high] != 0 {
-                let sub_result = core_fms_small_ref_fst(rhs, 1, lhs, BLOCK_BITS * (lhs_high - rhs_high - 1) as u32);
-                debug_assert!(sub_result.is_ok());
+                assert!(!bigint_sub_notruncate(lhs, rhs, lhs_high - rhs_high - 1));
                 quotient += 1;
             }
             result_lower = quotient;
@@ -498,7 +450,7 @@ pub fn bigint_div<A: Allocator>(
         }
         expand(lhs, 1);
         lhs[0] = rem;
-        lhs.truncate(effective_length(lhs));
+        truncate_zeros(lhs);
         return out;
     } else {
         let mut lhs_len = effective_length(lhs);
@@ -510,7 +462,7 @@ pub fn bigint_div<A: Allocator>(
             if lhs[lhs_len - 1] != 0 {
                 let (quo_upper, quo_lower, quo_power) = division_step(lhs, rhs.as_ref(), lhs_len - 1, rhs_len - 1);
                 out[quo_power] = quo_lower;
-                bigint_add(&mut out, &[quo_upper][..], BLOCK_BITS * (quo_power as u32 + 1));
+                bigint_add(&mut out, &[quo_upper][..], quo_power + 1);
                 debug_assert!(lhs[lhs_len - 1] == 0);
             }
             lhs_len -= 1;
@@ -522,15 +474,14 @@ pub fn bigint_div<A: Allocator>(
             0
         };
         bigint_add(&mut out, &[quo], 0);
-        lhs.truncate(effective_length(lhs));
+        truncate_zeros(lhs);
         return out;
     }
 }
 
 /// Calculates self /= divisor and returns the remainder of the division.
 #[stability::unstable(feature = "enable")]
-#[instrument(skip_all, level = "trace")]
-pub fn bigint_div_small(lhs: &mut [BlockInt], rhs: BlockInt) -> BlockInt {
+pub fn bigint_div_small<A: Allocator>(lhs: &mut Vec<BlockInt, A>, rhs: BlockInt) -> BlockInt {
     assert!(rhs != 0);
     let lhs_len = effective_length(lhs);
     if lhs_len == 0 {
@@ -545,6 +496,9 @@ pub fn bigint_div_small(lhs: &mut [BlockInt], rhs: BlockInt) -> BlockInt {
             debug_assert!(quo <= BlockInt::MAX as DoubleBlockInt);
             lhs[i] = quo as BlockInt;
             buffer = rem;
+        }
+        if lhs[lhs_len - 1] == 0 {
+            lhs.truncate(lhs_len - 1);
         }
         return buffer as BlockInt;
     }
@@ -684,13 +638,13 @@ mod tests {
         let mut x = parse("923645871236598172365987287530543", 10);
         let y = parse("58430657823473456743684735863478", 10);
         let z = parse("865215213413124715622302551667065", 10);
-        bigint_sub(&mut x, &y, 0).unwrap();
+        assert!(!bigint_sub(&mut x, &y, 0));
         assert_eq!(truncate_zeros(z), truncate_zeros(x));
 
         let x = parse("4294836225", 10);
         let mut y = parse("4294967297", 10);
         let z = parse("131072", 10);
-        bigint_sub(&mut y, &x, 0).unwrap();
+        assert!(!bigint_sub(&mut y, &x, 0));
         assert_eq!(truncate_zeros(y), truncate_zeros(z));
     }
 
@@ -699,7 +653,7 @@ mod tests {
         feanor_tracing::DelayedLogger::init_test();
         let mut x = parse("1000000000000000000", 16);
         let y = parse("FFFFFFFFFFFFFFFF00", 16);
-        bigint_sub(&mut x, &y, 0).unwrap();
+        assert!(!bigint_sub(&mut x, &y, 0));
         assert_eq!(vec![256], truncate_zeros(x));
     }
 
@@ -865,71 +819,60 @@ mod tests {
     }
 
     #[test]
-    fn test_core_fma_small() {
+    fn test_bigint_fma_small() {
         feanor_tracing::DelayedLogger::init_test();
-        let x = parse("10000000000000000000000000000000", 10);
-        let mut z = parse("100000000000000000000000000000000", 10);
-        bigint_fma_small_ref_fst(&x, 42, &mut z, 0);
-        assert_eq!(parse("520000000000000000000000000000000", 10), truncate_zeros(z));
+        let mut z = vec![];
+        bigint_fma_small(&mut z, &[0x1], 0x1, 0);
+        assert_eq!(&z, &[0x1]);
+        bigint_fma_small(&mut z, &[0x100000001], 0x100000000, 0);
+        assert_eq!(&z, &[0x100000001, 0x1]);
+        bigint_fma_small(&mut z, &[0xFFFF, 0x1], 0x1, 1);
+        assert_eq!(&z, &[0x100000001, 0x10000, 0x1]);
+        bigint_fma_small(&mut z, &[0xFFFFFFFF], 0x100000000, 0);
+        assert_eq!(&z, &[0x1, 0x10001, 0x1]);
 
-        let mut x = parse("10000000000000000000000000000000", 10);
-        let z = parse("100000000000000000000000000000000", 10);
-        bigint_fma_small_ref_snd(&mut x, 42, &z, 0);
-        assert_eq!(parse("520000000000000000000000000000000", 10), truncate_zeros(x));
-
-        let x = parse("10000000000000000000000000000000", 10);
-        let mut z = parse("100000000000000000000000000000000", 10);
-        bigint_fma_small_ref_fst(&x, 42, &mut z, 1);
-        assert_eq!(parse("940000000000000000000000000000000", 10), truncate_zeros(z));
-
-        let mut x = parse("10000000000000000000000000000000", 10);
-        let z = parse("100000000000000000000000000000000", 10);
-        bigint_fma_small_ref_snd(&mut x, 42, &z, 1);
-        assert_eq!(parse("940000000000000000000000000000000", 10), truncate_zeros(x));
-
-        let x = parse("10000000000000000000000000000000", 10);
-        let mut z = parse("100000000000000000000000000000000", 10);
-        bigint_fma_small_ref_fst(&x, 42, &mut z, 63);
-        assert_eq!(
-            parse("3873816255479005839460000000000000000000000000000000", 10),
-            truncate_zeros(z)
-        );
-
-        let mut x = parse("10000000000000000000000000000000", 10);
-        let z = parse("100000000000000000000000000000000", 10);
-        bigint_fma_small_ref_snd(&mut x, 42, &z, 63);
-        assert_eq!(
-            parse("3873816255479005839460000000000000000000000000000000", 10),
-            truncate_zeros(x)
-        );
+        let mut z = vec![0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF];
+        bigint_fma_small(&mut z, &[0x1], 0x1, 0);
+        assert_eq!(&z, &[0, 0, 0, 0x1]);
     }
 
     #[test]
     fn test_bigint_fms_small() {
         feanor_tracing::DelayedLogger::init_test();
-        let x = parse("10000000000000000000000000000000", 10);
-        let mut z = parse("1000000000000000000000000000000000", 10);
-        bigint_fms_small_ref_fst(&x, 42, &mut z, 0).unwrap();
-        assert_eq!(parse("580000000000000000000000000000000", 10), truncate_zeros(z));
+        let mut z = vec![];
+        assert!(bigint_fms_small(&mut z, &[0x1], 0x1, 0));
+        assert_eq!(&z, &[0x1]);
+        assert!(bigint_fms_small(&mut z, &[0x100000001], 0x100000000, 0));
+        assert_eq!(&z, &[0xFFFFFFFF, 0x1]);
+        assert!(!bigint_fms_small(&mut z, &[0xFFFF], 0x10000, 0));
+        assert_eq!(&z, &[0xFFFF, 0x1]);
+        assert!(!bigint_fms_small(&mut z, &[0x10000], 0x1, 0));
+        assert_eq!(&z, &[0xFFFFFFFFFFFFFFFF]);
 
-        let x = parse("10000000000000000000000000000001", 10);
-        let mut z = parse("1000000000000000000000000000000000", 10);
-        bigint_fms_small_ref_fst(&x, 42, &mut z, 0).unwrap();
-        assert_eq!(parse("579999999999999999999999999999958", 10), truncate_zeros(z));
+        let mut z = vec![0, 0, 0, 0, 0, 0x1];
+        assert!(!bigint_fms_small(&mut z, &[0x1], 0x1, 0));
+        assert_eq!(
+            &z,
+            &[
+                0xFFFFFFFFFFFFFFFF,
+                0xFFFFFFFFFFFFFFFF,
+                0xFFFFFFFFFFFFFFFF,
+                0xFFFFFFFFFFFFFFFF,
+                0xFFFFFFFFFFFFFFFF
+            ]
+        );
 
-        let x = parse("10000000000000000000010000000000", 10);
-        let mut z = parse("1000000000000000000000000000000000", 10);
-        bigint_fms_small_ref_fst(&x, 42, &mut z, 0).unwrap();
-        assert_eq!(parse("579999999999999999999580000000000", 10), truncate_zeros(z));
-
-        let x = parse("10000000000000000000010000000000", 10);
-        let mut z = parse("1000000000000000000000000000000000", 10);
-        bigint_fms_small_ref_fst(&x, 42, &mut z, 1).unwrap();
-        assert_eq!(parse("159999999999999999999160000000000", 10), truncate_zeros(z));
-
-        let x = parse("10000000000000000000010000000000", 10);
-        let mut z = parse("1000000000000000000000000000000000", 10);
-        assert!(bigint_fms_small_ref_fst(&x, 42, &mut z, 2).is_err());
-        assert_eq!(parse("680000000000000000001680000000000", 10), truncate_zeros(z));
+        let mut z = vec![0x1];
+        assert!(bigint_fms_small(&mut z, &[0, 0, 0, 0, 0, 0x1], 0x1, 0));
+        assert_eq!(
+            &z,
+            &[
+                0xFFFFFFFFFFFFFFFF,
+                0xFFFFFFFFFFFFFFFF,
+                0xFFFFFFFFFFFFFFFF,
+                0xFFFFFFFFFFFFFFFF,
+                0xFFFFFFFFFFFFFFFF
+            ]
+        );
     }
 }

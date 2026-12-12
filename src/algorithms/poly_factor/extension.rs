@@ -234,5 +234,6 @@ mod tests {
         assert_correct_factorization([1, 1, 0, 1]);
         assert_correct_factorization([1, 0, 2, 0]);
         assert_correct_factorization([0, 4, 0, 0]);
+        assert_correct_factorization([1, 4, 2, 2]);
     }
 }
