@@ -1,6 +1,7 @@
+use std::cmp::min;
+
 use tracing::instrument;
 
-use crate::PROBABILISTIC_REPETITIONS;
 use crate::algorithms::poly_factor::FactorPolyField;
 use crate::algorithms::poly_factor::integer::ProbablyNotSquarefree;
 use crate::algorithms::poly_gcd::PolyTFracGCDRing;
@@ -10,7 +11,6 @@ use crate::prelude::*;
 use crate::ring_impls::extension::{MonogenicExtension, MonogenicExtensionStore};
 use crate::ring_impls::poly::dense_poly::DensePolyRing;
 use crate::ring_impls::poly::{PolyRing, PolyRingStore};
-use crate::ring_impls::primitive_int::StaticRing;
 use crate::ring_properties::field::*;
 use crate::ring_properties::lift_poly_eval::InterpolationBaseRing;
 use crate::ring_properties::ordered::OrderedRingStore;
@@ -20,8 +20,16 @@ use crate::ring_properties::specialization::FiniteRingSpecializable;
 /// Factors a polynomial with coefficients in a field `K` that is a simple, finite-degree
 /// field extension of a base field that supports polynomial factorization.
 ///
-/// If the given polynomial is square-free, this will succeed, except with probability
-/// `2^-attempts`. If it is not square-free, this will always fail (i.e. return `Err`).
+/// This uses Trager's algorithm, i.e. factors the norm of `f(X + k theta)` over `K`, where `theta`
+/// is the generator of the extension and the shifts `k = 0, 1, -1, 2, -2, ...` are tried in this
+/// order, until one is found for which the norm is square-free. At most `attempts` shifts are
+/// tried.
+///
+/// If the given polynomial is square-free, this will succeed whenever `attempts` exceeds the
+/// number of shifts that do not work. This number is always bounded by `deg(f)^2 [L : K]`, but
+/// in practice, almost always one of the first few shifts works. In particular, passing
+/// `usize::MAX` guarantees success. If the polynomial is not square-free, this will always fail
+/// (i.e. return `Err`).
 #[stability::unstable(feature = "enable")]
 #[instrument(skip_all, level = "trace")]
 pub fn poly_factor_extfield_squarefree<P>(
@@ -78,19 +86,22 @@ where
     // Thus we find that there are at most `d(d + 1)/2 * [L : K]` many `k` such that `N(f(X + k theta))`
     // is not squarefree. This would even work if `k` is not an integer, but any element of `K`.
     // Note that we still require `char(K) >= d + 2` for the previous paragraph to work.
+    //
+    // We try `k = 0, 1, -1, 2, -2, ...` in this order, since the coefficients of `N(f(X + k theta))`
+    // grow with `deg(f) [L : K] log|k|`, which dominates the cost of the following steps. Since
+    // `max_bad_shifts` bounds the number of `k` that don't work, trying `max_bad_shifts + 1` values
+    // is guaranteed to succeed; in practice, almost always one of the first few values works.
 
     let characteristic = K.characteristic(&ZZbig).unwrap();
-    // choose bound about twice as large as necessary, so the probability of succeeding is almost 1/2
-    let bound = LX.degree(f).unwrap() * LX.degree(f).unwrap() * L.rank();
+    let max_bad_shifts = LX.degree(f).unwrap() * LX.degree(f).unwrap() * L.rank();
+    // we require that all tried values of `k` are distinct in `K`
     assert!(
         ZZbig.is_zero(&characteristic)
-            || ZZbig.is_geq(&characteristic, &int_cast(bound.try_into().unwrap(), ZZbig, ZZi64))
+            || ZZbig.is_gt(&characteristic, &int_cast(max_bad_shifts.try_into().unwrap(), ZZbig, ZZi64))
     );
 
-    let mut rng = oorandom::Rand64::new(0);
-
-    for _ in 0..attempts {
-        let k = StaticRing::<i32>::RING.get_uniformly_random(&bound.try_into().unwrap(), || rng.rand_u64());
+    let shifts = (0..).map(|i: i32| if i % 2 == 0 { -(i / 2) } else { (i + 1) / 2 });
+    for k in shifts.take(min(attempts, max_bad_shifts + 1)) {
         let lin_transform =
             LX.from_terms([(L.mul(L.canonical_gen(), L.int_hom().map(k)), 0), (L.one(), 1)].into_iter());
         let f_transformed = LX.evaluate(f, &lin_transform, &LX.inclusion());
@@ -150,7 +161,7 @@ where
     assert!(!KX.is_zero(f));
     let mut result: Vec<(El<P>, usize)> = Vec::new();
     for (non_irred_factor, k) in <_ as PolyTFracGCDRing>::power_decomposition(KX, f) {
-        for factor in poly_factor_extfield_squarefree(KX, &non_irred_factor, PROBABILISTIC_REPETITIONS)
+        for factor in poly_factor_extfield_squarefree(KX, &non_irred_factor, usize::MAX)
             .ok()
             .unwrap()
         {
