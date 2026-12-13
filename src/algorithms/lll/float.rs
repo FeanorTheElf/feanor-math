@@ -170,18 +170,24 @@ where
 
     let upper = RR.add_ref(&sum, &sum_error);
     assert!(!RR.is_neg(&upper), "Quadratic form is not positive semidefinite");
-    let (value, error) = if !RR.is_pos(&RR.sub_ref(&sum, &sum_error)) {
+    let lower = RR.sub_ref(&sum, &sum_error);
+    if !RR.is_pos(&lower) {
         // we assume the matrix is positive semi-definite
-        (
-            RR.div(&upper, &RR.int_hom().map(2)),
-            RR.div(&upper, &RR.int_hom().map(2)),
-        )
+        let half_upper = RR.div(&upper, &RR.int_hom().map(2));
+        *gso.cholesky.at_mut(i, i) = RR.get_ring().sqrt(half_upper.clone());
+        *gso.error_bound.at_mut(i, i) = RR.get_ring().sqrt(half_upper);
     } else {
-        (sum, sum_error)
-    };
-
-    *gso.cholesky.at_mut(i, i) = RR.get_ring().sqrt(value);
-    *gso.error_bound.at_mut(i, i) = RR.get_ring().sqrt(error);
+        // `|sqrt(x) - sqrt(y)| = |x - y| / (sqrt(x) + sqrt(y))`; using `sqrt(sum_error)` instead
+        // would make the error relative to `sqrt(eps)` instead of `eps`
+        let root = RR.get_ring().sqrt(sum.clone());
+        let lower_root = RR.get_ring().sqrt(lower);
+        let error = RR.add(
+            RR.div(&sum_error, &RR.add_ref(&root, &lower_root)),
+            RR.mul_ref(&root, eps),
+        );
+        *gso.cholesky.at_mut(i, i) = root;
+        *gso.error_bound.at_mut(i, i) = error;
+    }
 }
 
 /// Size-reduces the `i`-th basis vector, implicitly defined by
